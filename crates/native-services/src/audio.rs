@@ -401,7 +401,7 @@ fn transcode_opus(path: &Path, cache_dir: &Path) -> ServiceResult<PathBuf> {
     hasher.update(path.as_os_str().to_string_lossy().as_bytes());
     hasher.update(metadata.len().to_le_bytes());
     hasher.update(modified.to_le_bytes());
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = crate::preview::hex_digest(hasher.finalize());
     let output = cache_dir.join(format!("{}-opus.flac", &digest[..24]));
     if output.metadata().is_ok_and(|metadata| metadata.len() > 0) {
         return Ok(output);

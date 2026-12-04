@@ -254,7 +254,7 @@ fn email_preview(path: &Path) -> ServiceResult<RichPreview> {
     }
     blocks.push(block(
         RichBlockKind::Metadata,
-        format!("Attachments · {}", message.attachment_count()),
+        format!("Attachments · {}", message.attachments().count()),
     ));
     if let Some(body) = message.body_text(0) {
         blocks.extend(text_blocks(&body));
@@ -437,7 +437,7 @@ fn open_untrusted_sqlite(path: &Path, budget: Duration) -> ServiceResult<Connect
             format!("Unable to open SQLite database read-only: {error}"),
         )
     };
-    let connection = Connection::open_with_flags(
+    let mut connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -503,9 +503,8 @@ fn sqlite_preview(path: &Path) -> ServiceResult<RichPreview> {
             .map_err(sqlite_error)?;
         let columns = statement
             .column_names()
-            .iter()
             .take(MAX_TABLE_COLUMNS)
-            .map(|name| (*name).to_string())
+            .map(str::to_string)
             .collect::<Vec<_>>();
         blocks.push(block(RichBlockKind::Heading, format!("Sample · {table}")));
         blocks.push(block(RichBlockKind::TableHeader, columns.join("  ·  ")));
@@ -815,7 +814,7 @@ fn source_cache_key(path: &Path) -> String {
             digest.update(duration.as_nanos().to_le_bytes());
         }
     }
-    format!("{:x}", digest.finalize())
+    crate::preview::hex_digest(digest.finalize())
 }
 
 fn tag_value(source: &str, tag: &str) -> Option<String> {

@@ -584,7 +584,8 @@ impl PluginService {
             return Err(failure("Package platform is incompatible"));
         }
         if bytes.len() as u64 > MAX_PACKAGE_BYTES
-            || !format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(&entry.sha256)
+            || !crate::preview::hex_digest(Sha256::digest(bytes))
+                .eq_ignore_ascii_case(&entry.sha256)
         {
             return Err(failure("Integration package failed its integrity check"));
         }
@@ -1302,7 +1303,7 @@ mod tests {
             manifest,
             target: platform_target().into(),
             asset_url: "https://example.invalid/package.zip".into(),
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: crate::preview::hex_digest(Sha256::digest(bytes)),
         }
     }
 
