@@ -36,6 +36,13 @@ struct Registration {
     subscribers: HashMap<u64, mpsc::Sender<Result<Event, String>>>,
 }
 
+/// Why a path could not be registered, with the OS watcher that was created
+/// for it, if any, so the caller stops it after releasing the lock.
+struct RegistrationFailure {
+    error: ServiceError,
+    _unregistered: Option<notify::RecommendedWatcher>,
+}
+
 pub struct WatchSubscription {
     inner: Weak<WatcherInner>,
     keys: Vec<String>,
@@ -199,67 +206,26 @@ impl WatcherService {
             ..WatchEventQueue::default()
         });
         let (sender, receiver) = mpsc::channel();
-        let mut registrations = self
-            .inner
-            .registrations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (path, key) in paths.iter().zip(&keys) {
-            if let Some(registration) = registrations.get_mut(key) {
-                registration.subscribers.insert(id, sender.clone());
-                continue;
-            }
-
-            let callback_inner = Arc::downgrade(&self.inner);
-            let callback_key = key.clone();
-            let watcher =
-                match notify::recommended_watcher(move |event: Result<Event, notify::Error>| {
-                    let Some(inner) = callback_inner.upgrade() else {
-                        return;
-                    };
-                    let event = event.map_err(|error| error.to_string());
-                    let mut registrations = inner
-                        .registrations
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let Some(registration) = registrations.get_mut(&callback_key) else {
-                        return;
-                    };
-                    registration
-                        .subscribers
-                        .retain(|_, subscriber| subscriber.send(event.clone()).is_ok());
-                }) {
-                    Ok(watcher) => watcher,
-                    Err(error) => {
-                        for rollback_key in &keys {
-                            if let Some(registration) = registrations.get_mut(rollback_key) {
-                                registration.subscribers.remove(&id);
-                            }
-                        }
-                        registrations
-                            .retain(|_, registration| !registration.subscribers.is_empty());
-                        return Err(watcher_error("create filesystem watcher", error));
-                    }
-                };
-            let mut watcher = watcher;
-            if let Err(error) = watcher.watch(path, recursive_mode) {
-                for rollback_key in &keys {
-                    if let Some(registration) = registrations.get_mut(rollback_key) {
-                        registration.subscribers.remove(&id);
-                    }
-                }
-                registrations.retain(|_, registration| !registration.subscribers.is_empty());
-                return Err(watcher_error("register filesystem watcher", error));
-            }
-            let mut subscribers = HashMap::new();
-            subscribers.insert(id, sender.clone());
-            registrations.insert(
-                key.clone(),
-                Registration {
-                    _watcher: watcher,
-                    subscribers,
-                },
-            );
+        let registered = {
+            let mut registrations = self
+                .inner
+                .registrations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.register_paths(
+                &mut registrations,
+                &paths,
+                &keys,
+                id,
+                &sender,
+                recursive_mode,
+            )
+            .map_err(|failure| (failure, release_subscriber(&mut registrations, &keys, id)))
+        };
+        if let Err((failure, released)) = registered {
+            // Stopped here, after the lock is released; see `release_subscriber`.
+            drop(released);
+            return Err(failure.error);
         }
 
         let events = self.context.events();
@@ -286,6 +252,67 @@ impl WatcherService {
             events: event_queue,
             id,
         })
+    }
+
+    /// Add subscriber `id` to each path's registration, creating the OS
+    /// watcher for paths that have none. On failure the caller removes the
+    /// subscriber again; a watcher that was created but could not be
+    /// registered is handed back so it is not stopped under the lock.
+    fn register_paths(
+        &self,
+        registrations: &mut HashMap<String, Registration>,
+        paths: &[PathBuf],
+        keys: &[String],
+        id: u64,
+        sender: &mpsc::Sender<Result<Event, String>>,
+        recursive_mode: RecursiveMode,
+    ) -> Result<(), Box<RegistrationFailure>> {
+        for (path, key) in paths.iter().zip(keys) {
+            if let Some(registration) = registrations.get_mut(key) {
+                registration.subscribers.insert(id, sender.clone());
+                continue;
+            }
+
+            let callback_inner = Arc::downgrade(&self.inner);
+            let callback_key = key.clone();
+            let mut watcher =
+                notify::recommended_watcher(move |event: Result<Event, notify::Error>| {
+                    let Some(inner) = callback_inner.upgrade() else {
+                        return;
+                    };
+                    let event = event.map_err(|error| error.to_string());
+                    let mut registrations = inner
+                        .registrations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(registration) = registrations.get_mut(&callback_key) else {
+                        return;
+                    };
+                    registration
+                        .subscribers
+                        .retain(|_, subscriber| subscriber.send(event.clone()).is_ok());
+                })
+                .map_err(|error| RegistrationFailure {
+                    error: watcher_error("create filesystem watcher", error),
+                    _unregistered: None,
+                })?;
+            if let Err(error) = watcher.watch(path, recursive_mode) {
+                return Err(Box::new(RegistrationFailure {
+                    error: watcher_error("register filesystem watcher", error),
+                    _unregistered: Some(watcher),
+                }));
+            }
+            let mut subscribers = HashMap::new();
+            subscribers.insert(id, sender.clone());
+            registrations.insert(
+                key.clone(),
+                Registration {
+                    _watcher: watcher,
+                    subscribers,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Register a watcher without performing notify setup on the caller's executor.
@@ -381,20 +408,44 @@ impl Drop for WatchSubscription {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        let mut registrations = inner
-            .registrations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for key in &self.keys {
-            let remove = registrations.get_mut(key).is_some_and(|registration| {
-                registration.subscribers.remove(&self.id);
-                registration.subscribers.is_empty()
-            });
-            if remove {
-                registrations.remove(key);
-            }
-        }
+        let released = release_subscriber(
+            &mut inner
+                .registrations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &self.keys,
+            self.id,
+        );
+        // The lock guard above is gone by now; see `release_subscriber`.
+        drop(released);
     }
+}
+
+/// Remove subscriber `id` from `keys` and take out the registrations that
+/// leaves without subscribers.
+///
+/// The caller must drop the returned registrations only after releasing the
+/// registration lock. Dropping one stops its OS watcher, and on macOS that
+/// waits for the watcher's event thread to go idle. The event callback takes
+/// the registration lock, so stopping under the lock waits forever for a
+/// callback that is itself waiting for the lock.
+#[must_use = "drop the registrations after releasing the registration lock"]
+fn release_subscriber(
+    registrations: &mut HashMap<String, Registration>,
+    keys: &[String],
+    id: u64,
+) -> Vec<Registration> {
+    keys.iter()
+        .filter_map(|key| {
+            let registration = registrations.get_mut(key)?;
+            registration.subscribers.remove(&id);
+            if registration.subscribers.is_empty() {
+                registrations.remove(key)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn coalescing_worker(
@@ -553,6 +604,49 @@ mod tests {
     use super::*;
     use crate::{NativeServices, ResourcePaths, ServiceEvent, WatcherState};
     use std::fs;
+
+    #[test]
+    fn releasing_a_watcher_while_its_folder_changes_does_not_deadlock() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().to_path_buf();
+        let services = NativeServices::new(ResourcePaths::test(temp.path()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let folder = folder.clone();
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut index = 0_u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = fs::write(folder.join(format!("change-{}.txt", index % 16)), b"x");
+                    index = index.wrapping_add(1);
+                }
+            })
+        };
+
+        // The OS watcher's callback takes the registration lock. Stopping
+        // the watcher under that lock waits forever for a callback that is
+        // waiting for the lock, so run the releases off-thread and bound
+        // them.
+        let (done, finished) = mpsc::channel();
+        let watcher = services.watcher.clone();
+        let watched = folder.clone();
+        thread::spawn(move || {
+            for _ in 0..200 {
+                let subscription = watcher.watch(vec![watched.clone()]).unwrap();
+                thread::sleep(Duration::from_millis(2));
+                drop(subscription);
+            }
+            let _ = done.send(());
+        });
+        let released = finished.recv_timeout(Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(
+            released.is_ok(),
+            "releasing a watcher deadlocked against its own change callback"
+        );
+        assert_eq!(services.watcher.registration_count(), 0);
+    }
 
     #[test]
     fn watcher_storm_paths_collapse_to_the_watched_roots() {
