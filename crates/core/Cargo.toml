@@ -20,7 +20,7 @@ unrar = "0.5"
 unrar_sys = "0.5"
 widestring = "1"
 # Keep the established source-level crate name while using the maintained fork.
-sevenz-rust = { package = "sevenz-rust2", version = "=0.20.2", features = ["aes256", "compress"] }
+sevenz-rust = { package = "sevenz-rust2", version = "=0.21.6", features = ["aes256", "compress"] }
 tracing = "0.1"
 trash = "5.2.6"
 
