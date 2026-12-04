@@ -1,6 +1,6 @@
 {
   "name": "explorie",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "packageManager": "pnpm@9.15.9",
   "description": "Ridiculously fast, fully-hackable file manager.",
