@@ -293,7 +293,9 @@ jobs:
         run: cargo nextest run --locked --profile ci --workspace
 
       - name: Build GPUI Windows release
-        timeout-minutes: 20
+        # A dependency change misses the Rust cache; a cold build has taken
+        # 14 to more than 20 minutes on hosted runners.
+        timeout-minutes: 35
         shell: pwsh
         run: |
           node scripts/package-plugins.mjs --target x86_64-pc-windows-msvc
