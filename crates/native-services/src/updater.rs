@@ -557,7 +557,7 @@ fn download_installer(
             "The update payload size does not match its release metadata",
         ));
     }
-    let actual_sha256 = format!("{:x}", hasher.finalize());
+    let actual_sha256 = crate::preview::hex_digest(hasher.finalize());
     if actual_sha256 != expected_sha256 {
         return Err(ServiceError::new(
             ErrorCode::InvalidInput,
@@ -567,11 +567,25 @@ fn download_installer(
     Ok(())
 }
 
+/// Feeds written bytes to a digest; sha2 0.11 hashers are no longer writers.
+struct DigestWriter<'a>(&'a mut Sha256);
+
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn hash_file(path: &Path) -> ServiceResult<String> {
     let mut file = File::open(path).map_err(ServiceError::from)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(ServiceError::from)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    io::copy(&mut file, &mut DigestWriter(&mut hasher)).map_err(ServiceError::from)?;
+    Ok(crate::preview::hex_digest(hasher.finalize()))
 }
 
 fn validate_downloaded_update(cache_dir: &Path, update: &DownloadedUpdate) -> ServiceResult<()> {
@@ -1289,7 +1303,7 @@ mod tests {
     fn downloaded_payload_must_match_metadata_digest_and_size() {
         let temp = tempfile::tempdir().unwrap();
         let payload = b"fixture update payload";
-        let correct_hash = format!("{:x}", Sha256::digest(payload));
+        let correct_hash = crate::preview::hex_digest(Sha256::digest(payload));
         for (size, digest, accepted) in [
             (payload.len() as u64, correct_hash.as_str(), true),
             (payload.len() as u64, "a".repeat(64).as_str(), false),

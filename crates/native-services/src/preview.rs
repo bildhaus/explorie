@@ -1061,7 +1061,8 @@ fn update_windows_file_identity(digest: &mut Sha256, path: &Path) {
     }
 }
 
-fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
+/// Lowercase hex of a digest (sha2 0.11 output no longer implements `LowerHex`).
+pub(crate) fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
     bytes
         .as_ref()
         .iter()
