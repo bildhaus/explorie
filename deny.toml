@@ -20,7 +20,13 @@ all-features = false
 unmaintained = "workspace"
 unsound = "workspace"
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is flagged unmaintained, with no fixed version and no reported
+    # vulnerability. GPUI, Arrow and Parquet link it regardless, so dropping
+    # Explorie's own use would not take it out of the binary. Revisit when
+    # those move off it or the advisory gains a patched release.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; chrono stays in the tree through GPUI and Arrow" },
+]
 
 [licenses]
 # Every license here permits distributing Explorie's binaries under MIT.

@@ -557,7 +557,7 @@ fn download_installer(
             "The update payload size does not match its release metadata",
         ));
     }
-    let actual_sha256 = format!("{:x}", hasher.finalize());
+    let actual_sha256 = crate::preview::hex_digest(hasher.finalize());
     if actual_sha256 != expected_sha256 {
         return Err(ServiceError::new(
             ErrorCode::InvalidInput,
@@ -570,8 +570,15 @@ fn download_installer(
 fn hash_file(path: &Path) -> ServiceResult<String> {
     let mut file = File::open(path).map_err(ServiceError::from)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(ServiceError::from)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(ServiceError::from)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(crate::preview::hex_digest(hasher.finalize()))
 }
 
 fn validate_downloaded_update(cache_dir: &Path, update: &DownloadedUpdate) -> ServiceResult<()> {
@@ -1289,7 +1296,7 @@ mod tests {
     fn downloaded_payload_must_match_metadata_digest_and_size() {
         let temp = tempfile::tempdir().unwrap();
         let payload = b"fixture update payload";
-        let correct_hash = format!("{:x}", Sha256::digest(payload));
+        let correct_hash = crate::preview::hex_digest(Sha256::digest(payload));
         for (size, digest, accepted) in [
             (payload.len() as u64, correct_hash.as_str(), true),
             (payload.len() as u64, "a".repeat(64).as_str(), false),

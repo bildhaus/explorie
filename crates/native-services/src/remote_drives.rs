@@ -1576,7 +1576,7 @@ fn install_winfsp_blocking(context: &ServiceContext) -> ServiceResult<()> {
                 }
                 hasher.update(&buffer[..read]);
             }
-            Ok(format!("{:x}", hasher.finalize()))
+            Ok(crate::preview::hex_digest(hasher.finalize()))
         };
         if digest(&bundled)? != EXPECTED_SHA256 {
             return Err(ServiceError::new(
