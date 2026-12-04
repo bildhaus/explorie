@@ -56,6 +56,8 @@ mod error_reports;
 mod file_clipboard;
 #[cfg(test)]
 mod finder_parity_tests;
+#[cfg(test)]
+mod item_actions_tests;
 mod native_text_input;
 mod operation;
 mod operation_recovery;
@@ -220,6 +222,10 @@ gpui::actions!(
         RetryOperation,
         NewFolder,
         NewNote,
+        NewFile,
+        DuplicateSelected,
+        CopyPath,
+        OpenTerminal,
         RenameSelected,
         NewWebsiteLink,
         Undo,

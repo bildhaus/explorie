@@ -26,6 +26,7 @@ Current features:
 - **File previews:** One Explorie-owned Quick Look experience on Windows and macOS, including selected-set navigation and an index sheet, plus images, embedded audio/video, locally rendered PDFs, highlighted text/code, archive listings, and optional helper-generated previews. On macOS, system Quick Look thumbnails and preview images cover HEIC/HEIF, camera RAW, video, Office and iWork files without extra helpers, and files, folders and apps show their Finder icons.
 - **Finder conventions on macOS:** A native menu bar (including the Services menu), Finder's default shortcuts, application bundles that open like files (with Show Package Contents), folder symlinks you can browse into, Finder tags shown in rows and searchable in smart folders, cloud-only (iCloud/File Provider) items marked and never downloaded just to preview them, and Spotlight-backed searches with a crawler fallback.
 - **System clipboard:** Copy, cut and paste files between explorie windows and Finder or Explorer.
+- **Everyday actions:** Duplicate items in place, create an empty file with any extension, copy paths as text, and open a terminal in a folder (Terminal on macOS; Windows Terminal, or a console when it is not installed). Right-clicking empty space offers New Folder, New File, Paste, Open in Terminal and Copy Path for the folder being shown.
 - **Archives:** Built-in ZIP, 7z, TAR/TAR.GZ and RAR handling, plus bundled upstream 7-Zip 26.03 for inspecting and extracting XZ, BZIP2, GZIP, CAB, ISO, WIM, MSI, DMG and other supported archive/disk-image formats. No separate 7-Zip installation is needed. Additional formats are extract-only in Explorie; single-stream formats decompress one layer (for example, `files.tar.xz` produces `files.tar`).
 - **Custom metadata:** Read/write `.explorie.json` for custom fields per folder.
 - **Theming:** Dark/light/system themes, accent colors, local font stacks, UI scale, density, and more.
@@ -304,6 +305,9 @@ Each platform gets its native file manager's conventions: Explorer-style keys on
 | Search filenames                      | `Ctrl+F`                       | `Cmd+F`                       |
 | New folder                            | `Ctrl+Shift+N`                 | `Cmd+Shift+N`                 |
 | Copy / Cut / Paste                    | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | `Cmd+C` / `Cmd+X` / `Cmd+V`   |
+| Duplicate                             | `Ctrl+Shift+D`                 | `Cmd+D`                       |
+| Copy path as text                     | `Ctrl+Alt+Shift+C`             | `Cmd+Option+Shift+C`          |
+| Open in terminal                      | `Ctrl+Alt+T`                   | `Cmd+Option+T`                |
 | Undo / Redo                           | `Ctrl+Z` / `Ctrl+Y`            | `Cmd+Z` / `Cmd+Shift+Z`       |
 | Show or hide hidden files             | `Ctrl+H`                       | `Cmd+Shift+.`                 |
 | List / Grid / Column view             | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | `Cmd+2` / `Cmd+1` / `Cmd+3`   |

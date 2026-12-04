@@ -362,6 +362,11 @@ pub(crate) enum ContextMenuAction {
     ExtractArchive,
     ShowPackageContents,
     Paste,
+    Duplicate,
+    CopyPath,
+    OpenTerminal,
+    NewFolder,
+    NewFile,
 }
 
 impl ContextMenuAction {
@@ -395,6 +400,13 @@ impl ContextMenuAction {
             Self::ShowPackageContents => "Show Package Contents".to_string(),
             Self::Paste if count > 1 => format!("Paste ({count})"),
             Self::Paste => "Paste".to_string(),
+            Self::Duplicate if count > 1 => format!("Duplicate ({count})"),
+            Self::Duplicate => "Duplicate".to_string(),
+            Self::CopyPath if count > 1 => format!("Copy Paths ({count})"),
+            Self::CopyPath => "Copy Path".to_string(),
+            Self::OpenTerminal => "Open in Terminal".to_string(),
+            Self::NewFolder => "New Folder".to_string(),
+            Self::NewFile => "New File".to_string(),
         }
     }
 
@@ -416,6 +428,10 @@ impl ContextMenuAction {
             Self::ExtractArchive => "extract",
             Self::ShowPackageContents => "folder",
             Self::Paste => "paste",
+            Self::Duplicate | Self::CopyPath => "copy",
+            Self::OpenTerminal => "arrow-right",
+            Self::NewFolder => "folder",
+            Self::NewFile => "file",
         }
     }
 
@@ -428,6 +444,10 @@ impl ContextMenuAction {
             Self::Cut => binding_for(overrides, "file-cut"),
             Self::Trash => binding_for(overrides, "file-trash"),
             Self::Paste => binding_for(overrides, "file-paste"),
+            Self::Duplicate => binding_for(overrides, "file-duplicate"),
+            Self::CopyPath => binding_for(overrides, "file-copy-path"),
+            Self::OpenTerminal => binding_for(overrides, "file-open-terminal"),
+            Self::NewFolder => binding_for(overrides, "file-new-folder"),
             _ => None,
         }?;
         Some(display_binding(&binding))
@@ -454,6 +474,11 @@ impl ContextMenuAction {
             Self::ExtractArchive => "extract-archive",
             Self::ShowPackageContents => "show-package-contents",
             Self::Paste => "paste",
+            Self::Duplicate => "duplicate",
+            Self::CopyPath => "copy-path",
+            Self::OpenTerminal => "open-terminal",
+            Self::NewFolder => "new-folder",
+            Self::NewFile => "new-file",
         };
         format!("context-menu-{name}")
     }

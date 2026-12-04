@@ -9,6 +9,7 @@ use explorie_native_services::{FileOperationState, ResourcePaths, ServiceEvent};
 use gpui::TestAppContext;
 use uuid::Uuid;
 
+use super::tests::empty_space_menu;
 use super::*;
 use crate::file_clipboard::MemoryFileClipboard;
 
@@ -323,7 +324,12 @@ fn text_on_the_clipboard_means_nothing_to_paste(cx: &mut TestAppContext) {
         );
 
         view.open_empty_context_menu(gpui::point(px(10.0), px(10.0)), cx);
-        assert!(view.context_menu.menu.is_none(), "no Paste to offer");
+        assert_eq!(
+            view.context_menu_actions(),
+            empty_space_menu(false),
+            "no Paste to offer"
+        );
+        view.close_context_menu(cx);
     });
 }
 
@@ -343,10 +349,7 @@ fn paste_falls_back_to_the_in_app_state_when_the_clipboard_is_unreadable(cx: &mu
     clipboard.unreadable.store(true, Ordering::Release);
     view.update(cx, |view, cx| {
         view.open_empty_context_menu(gpui::point(px(10.0), px(10.0)), cx);
-        assert_eq!(
-            view.context_menu_actions(),
-            vec![(ContextMenuAction::Paste, false)]
-        );
+        assert_eq!(view.context_menu_actions(), empty_space_menu(true));
         view.close_context_menu(cx);
         view.paste(cx);
         let request = view.operations.latest().unwrap().request().clone();
@@ -366,7 +369,8 @@ fn paste_affordances_follow_the_system_clipboard(cx: &mut TestAppContext) {
         view.browser.set_view_mode(ViewMode::List);
         view.listing.state = ListingState::Ready;
         view.open_empty_context_menu(gpui::point(px(10.0), px(10.0)), cx);
-        assert!(view.context_menu.menu.is_none());
+        assert_eq!(view.context_menu_actions(), empty_space_menu(false));
+        view.close_context_menu(cx);
     });
     cx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
     cx.run_until_parked();
@@ -377,10 +381,7 @@ fn paste_affordances_follow_the_system_clipboard(cx: &mut TestAppContext) {
     }));
     view.update(cx, |view, cx| {
         view.open_empty_context_menu(gpui::point(px(10.0), px(10.0)), cx);
-        assert_eq!(
-            view.context_menu_actions(),
-            vec![(ContextMenuAction::Paste, false)]
-        );
+        assert_eq!(view.context_menu_actions(), empty_space_menu(true));
         assert!(
             view.clipboard.state.is_none(),
             "foreign copies stay out of the panel"
@@ -483,7 +484,7 @@ fn files_macos_withholds_explain_how_to_paste_them(cx: &mut TestAppContext) {
         view.open_empty_context_menu(gpui::point(px(10.0), px(10.0)), cx);
         assert_eq!(
             view.context_menu_actions(),
-            vec![(ContextMenuAction::Paste, false)],
+            empty_space_menu(true),
             "a peek still sees the files"
         );
         assert!(

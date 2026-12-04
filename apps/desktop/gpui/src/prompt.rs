@@ -6,6 +6,7 @@ use explorie_native_services::{ArchiveFormat, CompressionLevel};
 pub enum MutationPromptKind {
     NewFolder,
     NewNote,
+    NewFile,
     NewWebsiteLinkName,
     NewWebsiteLinkUrl {
         name: String,
@@ -62,6 +63,7 @@ impl MutationPrompt {
         match self.kind {
             MutationPromptKind::NewFolder => "New Folder",
             MutationPromptKind::NewNote => "New Markdown Note",
+            MutationPromptKind::NewFile => "New File",
             MutationPromptKind::NewWebsiteLinkName
             | MutationPromptKind::NewWebsiteLinkUrl { .. } => "New Website Link",
             MutationPromptKind::Rename { .. } => "Rename Item",

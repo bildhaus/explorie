@@ -33,6 +33,17 @@ impl DirectoryWindow {
         cx.notify();
     }
 
+    /// Ask for the name of a new empty file. The extension is whatever the
+    /// user types, unlike New Note, which always makes a Markdown file.
+    pub(crate) fn prompt_new_file(&mut self, cx: &mut Context<Self>) {
+        self.search.active = false;
+        self.mutation.prompt = Some(MutationPrompt::new(
+            MutationPromptKind::NewFile,
+            String::new(),
+        ));
+        cx.notify();
+    }
+
     pub(crate) fn prompt_new_website_link(&mut self, cx: &mut Context<Self>) {
         self.search.active = false;
         self.mutation.prompt = Some(MutationPrompt::new(
@@ -452,6 +463,10 @@ impl DirectoryWindow {
                 .services
                 .mutations
                 .create_note(self.browser.path().to_path_buf(), name),
+            MutationPromptKind::NewFile => self
+                .services
+                .mutations
+                .create_file(self.browser.path().to_path_buf(), name),
             MutationPromptKind::NewWebsiteLinkUrl { name: link_name } => self
                 .services
                 .mutations
@@ -488,6 +503,9 @@ impl DirectoryWindow {
                             }
                             MutationPromptKind::NewNote => {
                                 UndoRecord::created(CreatedKind::Note, path.clone())
+                            }
+                            MutationPromptKind::NewFile => {
+                                UndoRecord::created(CreatedKind::File, path.clone())
                             }
                             MutationPromptKind::NewWebsiteLinkUrl { .. } => {
                                 let url = prompt.input.trim().to_string();
@@ -682,7 +700,9 @@ impl DirectoryWindow {
         let is_basic = !is_destructive && !is_archive;
         let title = prompt.title();
         let (subtitle, submit_label) = match &prompt.kind {
-            MutationPromptKind::NewFolder | MutationPromptKind::NewNote => (None, "Create"),
+            MutationPromptKind::NewFolder
+            | MutationPromptKind::NewNote
+            | MutationPromptKind::NewFile => (None, "Create"),
             MutationPromptKind::NewWebsiteLinkName => (None, "Next"),
             MutationPromptKind::NewWebsiteLinkUrl { .. } => {
                 (Some("Enter an HTTP or HTTPS URL"), "Create")
@@ -720,6 +740,7 @@ impl DirectoryWindow {
         let input_label = match &prompt.kind {
             MutationPromptKind::NewFolder => "Folder name",
             MutationPromptKind::NewNote => "Note name",
+            MutationPromptKind::NewFile => "File name, with its extension",
             MutationPromptKind::NewWebsiteLinkName => "Link name",
             MutationPromptKind::NewWebsiteLinkUrl { .. } => "Website URL",
             MutationPromptKind::Rename { .. } => "New name",
@@ -924,6 +945,7 @@ impl DirectoryWindow {
             | MutationPromptKind::Trash { .. } => true,
             MutationPromptKind::NewFolder
             | MutationPromptKind::NewNote
+            | MutationPromptKind::NewFile
             | MutationPromptKind::NewWebsiteLinkName
             | MutationPromptKind::NewWebsiteLinkUrl { .. }
             | MutationPromptKind::Rename { .. }

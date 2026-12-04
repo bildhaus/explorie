@@ -4,7 +4,7 @@ use explorie_native_services::ResourcePaths;
 use gpui::{KeyBinding, TestAppContext};
 use uuid::Uuid;
 
-use super::tests::POLL_TIMEOUT;
+use super::tests::{POLL_TIMEOUT, empty_space_menu};
 use super::*;
 
 struct ColumnFixture {
@@ -280,10 +280,7 @@ fn ancestor_background_context_menu_targets_clicked_column(cx: &mut TestAppConte
         );
         assert!(view.effective_selected_paths().is_empty());
         assert!(view.context_menu.menu.as_ref().unwrap().paths.is_empty());
-        assert_eq!(
-            view.context_menu_actions(),
-            vec![(ContextMenuAction::Paste, false)]
-        );
+        assert_eq!(view.context_menu_actions(), empty_space_menu(true));
     });
     view.update(window, |view, cx| {
         view.execute_context_menu_action(ContextMenuAction::Paste, cx);
