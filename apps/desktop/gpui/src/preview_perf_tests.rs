@@ -28,6 +28,8 @@ fn file_entry(path: PathBuf) -> FileEntry {
         path,
         size: 0,
         modified: SystemTime::UNIX_EPOCH,
+        created: None,
+        permissions: None,
         hidden: false,
         is_dir: false,
         custom: std::collections::HashMap::new(),

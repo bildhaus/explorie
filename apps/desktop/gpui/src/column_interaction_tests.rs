@@ -52,6 +52,8 @@ impl ColumnFixture {
                             path: entry.path(),
                             size: metadata.len(),
                             modified: metadata.modified().unwrap(),
+                            created: None,
+                            permissions: None,
                             hidden: false,
                             is_dir: metadata.is_dir(),
                             custom: Default::default(),

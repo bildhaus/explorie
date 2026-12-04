@@ -1270,38 +1270,46 @@ impl DirectoryWindow {
         } else {
             184.0
         };
-        let sort_menu = [SortKey::Name, SortKey::Size, SortKey::Modified]
-            .into_iter()
-            .map(|key| {
-                let active = self.browser.sort_key() == key;
-                let label = if active {
-                    format!(
-                        "{} {}",
-                        key.label(),
-                        self.browser.sort_direction().indicator()
-                    )
-                } else {
-                    key.label().to_string()
-                };
-                toolbar_menu_item(
-                    match &key {
-                        SortKey::Name => "toolbar-sort-name",
-                        SortKey::Size => "toolbar-sort-size",
-                        SortKey::Modified => "toolbar-sort-modified",
-                        SortKey::Custom(_) => unreachable!("toolbar contains built-in sorts only"),
-                    },
-                    label,
-                    "sort",
-                    palette,
-                    active,
+        let sort_menu = [
+            SortKey::Name,
+            SortKey::Kind,
+            SortKey::Size,
+            SortKey::Modified,
+            SortKey::Created,
+        ]
+        .into_iter()
+        .map(|key| {
+            let active = self.browser.sort_key() == key;
+            let label = if active {
+                format!(
+                    "{} {}",
+                    key.label(),
+                    self.browser.sort_direction().indicator()
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_toolbar_menu(cx);
-                    this.set_sort(key.clone(), cx);
-                }))
-                .into_any_element()
-            })
-            .collect::<Vec<_>>();
+            } else {
+                key.label().to_string()
+            };
+            toolbar_menu_item(
+                match &key {
+                    SortKey::Name => "toolbar-sort-name",
+                    SortKey::Size => "toolbar-sort-size",
+                    SortKey::Modified => "toolbar-sort-modified",
+                    SortKey::Kind => "toolbar-sort-kind",
+                    SortKey::Created => "toolbar-sort-created",
+                    SortKey::Custom(_) => unreachable!("toolbar contains built-in sorts only"),
+                },
+                label,
+                "sort",
+                palette,
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.close_toolbar_menu(cx);
+                this.set_sort(key.clone(), cx);
+            }))
+            .into_any_element()
+        })
+        .collect::<Vec<_>>();
         let filter_menu = [EntryFilter::All, EntryFilter::Folders, EntryFilter::Files]
             .into_iter()
             .map(|filter| {

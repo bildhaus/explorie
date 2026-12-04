@@ -86,8 +86,18 @@ pub enum SortKey {
     Name,
     Size,
     Modified,
+    /// By extension, ignoring case; files without one come first.
+    Kind,
+    /// By creation time; items whose filesystem records none come first.
+    Created,
     Custom(String),
 }
+
+/// Storage keys of the sorts added after custom fields existed. A custom
+/// field may be called "kind" or "created", so these carry a prefix no
+/// `.explorie.json` field is expected to use.
+const KIND_STORAGE_KEY: &str = "explorie:kind";
+const CREATED_STORAGE_KEY: &str = "explorie:created";
 
 impl SortKey {
     pub fn label(&self) -> &str {
@@ -95,6 +105,8 @@ impl SortKey {
             Self::Name => "Name",
             Self::Size => "Size",
             Self::Modified => "Modified",
+            Self::Kind => "Kind",
+            Self::Created => "Date Created",
             Self::Custom(key) => key,
         }
     }
@@ -104,17 +116,22 @@ impl SortKey {
         if key.is_empty() || key.len() > 128 || key.chars().any(char::is_control) {
             return Err("custom sort keys must contain 1 to 128 visible characters".to_string());
         }
-        if matches!(key.as_str(), "name" | "size" | "modified") {
+        if matches!(
+            key.as_str(),
+            "name" | "size" | "modified" | KIND_STORAGE_KEY | CREATED_STORAGE_KEY
+        ) {
             return Err("built-in sort keys cannot be represented as custom keys".to_string());
         }
         Ok(Self::Custom(key))
     }
 
-    fn from_storage_key(key: String) -> Result<Self, String> {
+    pub(crate) fn from_storage_key(key: String) -> Result<Self, String> {
         match key.as_str() {
             "name" => Ok(Self::Name),
             "size" => Ok(Self::Size),
             "modified" => Ok(Self::Modified),
+            KIND_STORAGE_KEY => Ok(Self::Kind),
+            CREATED_STORAGE_KEY => Ok(Self::Created),
             _ => Self::custom(key),
         }
     }
@@ -124,6 +141,8 @@ impl SortKey {
             Self::Name => "name",
             Self::Size => "size",
             Self::Modified => "modified",
+            Self::Kind => KIND_STORAGE_KEY,
+            Self::Created => CREATED_STORAGE_KEY,
             Self::Custom(key) => key,
         }
     }
@@ -748,7 +767,9 @@ impl BrowserState {
         self.sort_key = match self.sort_key {
             SortKey::Name => SortKey::Size,
             SortKey::Size => SortKey::Modified,
-            SortKey::Modified | SortKey::Custom(_) => SortKey::Name,
+            SortKey::Modified | SortKey::Kind | SortKey::Created | SortKey::Custom(_) => {
+                SortKey::Name
+            }
         };
         self.sort_direction = SortDirection::Ascending;
         self.resort_visible_entries();
@@ -1182,6 +1203,9 @@ struct SortItem<'a> {
     folder: bool,
     size: u64,
     modified: SystemTime,
+    created: Option<SystemTime>,
+    /// The extension as written; compared ignoring ASCII case.
+    kind: &'a str,
     natural: &'a [u8],
     index: usize,
 }
@@ -1290,6 +1314,12 @@ impl EntryListing {
             folder: is_folder_like(entry),
             size: entry.size,
             modified: entry.modified,
+            created: entry.created,
+            kind: entry
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default(),
             natural: self.keys[index].natural(),
             index,
         }
@@ -1333,6 +1363,14 @@ impl EntryListing {
                 SortKey::Name => directed(names()),
                 SortKey::Size => directed(left.size.cmp(&right.size)).then_with(names),
                 SortKey::Modified => directed(left.modified.cmp(&right.modified)).then_with(names),
+                SortKey::Kind => directed(
+                    left.kind
+                        .bytes()
+                        .map(|byte| byte.to_ascii_lowercase())
+                        .cmp(right.kind.bytes().map(|byte| byte.to_ascii_lowercase())),
+                )
+                .then_with(names),
+                SortKey::Created => directed(left.created.cmp(&right.created)).then_with(names),
                 SortKey::Custom(key) => directed(compare_custom_fields(
                     &self.entries[left.index],
                     &self.entries[right.index],
@@ -1702,6 +1740,8 @@ mod tests {
             path: PathBuf::from("root").join(name),
             size,
             modified: UNIX_EPOCH + Duration::from_secs(modified),
+            created: None,
+            permissions: None,
             hidden,
             is_dir,
             custom: HashMap::new(),
@@ -1714,6 +1754,75 @@ mod tests {
             is_cloud_placeholder: false,
             tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn kind_and_created_sorts_keep_folders_first_and_break_ties_by_name() {
+        let mut state = BrowserState::new(PathBuf::from("root"));
+        let created = |name: &str, seconds: Option<u64>| {
+            let mut file = entry(name, false, 1, false, 0);
+            file.created = seconds.map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+            file
+        };
+        state.replace_entries(vec![
+            created("b.TXT", Some(30)),
+            created("a.txt", Some(10)),
+            created("photo.jpg", Some(20)),
+            created("README", None),
+            entry("folder", true, 0, false, 0),
+        ]);
+        let names = |state: &BrowserState| -> Vec<String> {
+            state
+                .visible_entries()
+                .iter()
+                .map(|entry| {
+                    entry
+                        .path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+
+        // Extensions ignore case; no extension sorts first; names break ties.
+        state.set_sort(SortKey::Kind);
+        assert_eq!(
+            names(&state),
+            ["folder", "README", "photo.jpg", "a.txt", "b.TXT"]
+        );
+        state.set_sort(SortKey::Kind);
+        assert_eq!(state.sort_direction(), SortDirection::Descending);
+        assert_eq!(
+            names(&state),
+            ["folder", "a.txt", "b.TXT", "photo.jpg", "README"]
+        );
+
+        // Items with no recorded creation time come before dated ones.
+        state.set_sort(SortKey::Created);
+        assert_eq!(
+            names(&state),
+            ["folder", "README", "a.txt", "photo.jpg", "b.TXT"]
+        );
+    }
+
+    #[test]
+    fn added_sort_keys_persist_without_shadowing_custom_fields() {
+        for key in [SortKey::Kind, SortKey::Created] {
+            let stored = serde_json::to_string(&key).unwrap();
+            assert_eq!(serde_json::from_str::<SortKey>(&stored).unwrap(), key);
+        }
+        // A custom field can still be called "kind" or "created".
+        assert_eq!(
+            serde_json::from_str::<SortKey>("\"kind\"").unwrap(),
+            SortKey::Custom("kind".to_string())
+        );
+        assert_eq!(
+            SortKey::from_storage_key("created".to_string()).unwrap(),
+            SortKey::Custom("created".to_string())
+        );
+        assert!(SortKey::custom("explorie:kind").is_err());
     }
 
     #[test]

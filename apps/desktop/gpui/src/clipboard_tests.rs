@@ -48,6 +48,8 @@ impl Fixture {
             path: self.file(name),
             size: 6,
             modified: SystemTime::UNIX_EPOCH,
+            created: None,
+            permissions: None,
             hidden: false,
             is_dir: false,
             custom: Default::default(),

@@ -337,6 +337,7 @@ impl DirectoryWindow {
             CommandId::Duplicate => self.duplicate_selected(cx),
             CommandId::CopyPath => self.copy_selected_paths_as_text(cx),
             CommandId::OpenTerminal => self.open_terminal_here(cx),
+            CommandId::TogglePauseOperation => self.toggle_pause_latest_operation(cx),
             CommandId::Rename => self.prompt_rename_selected(cx),
             CommandId::Copy => self.copy_selected(cx),
             CommandId::Cut => self.cut_selected(cx),

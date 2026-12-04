@@ -296,3 +296,35 @@ fn item_context_menus_offer_the_everyday_actions(cx: &mut TestAppContext) {
     });
     remove_fixture(&directory);
 }
+
+#[gpui::test]
+fn pausing_reports_when_there_is_nothing_to_pause(cx: &mut TestAppContext) {
+    let directory = fixture_dir();
+    let services = NativeServices::new(ResourcePaths::test(&directory));
+    let (view, cx) = open_window(cx, services, &directory);
+    view.update(cx, |view, cx| {
+        view.execute_command(CommandId::TogglePauseOperation, cx);
+        assert_eq!(
+            view.status_message.as_deref(),
+            Some("No file operation is running")
+        );
+
+        // A record whose native job has already ended cannot be paused.
+        view.operations.track(
+            "finished-job".to_string(),
+            FileOperationRequest {
+                kind: FileOperationKind::Copy,
+                sources: vec![directory.join("missing.txt")],
+                destination: Some(directory.clone()),
+                conflict_policy: ConflictPolicy::Error,
+            },
+        );
+        view.execute_command(CommandId::TogglePauseOperation, cx);
+        assert_eq!(
+            view.status_message.as_deref(),
+            Some("The operation already finished")
+        );
+        assert!(!view.operations.operations()[0].is_paused());
+    });
+    remove_fixture(&directory);
+}

@@ -131,6 +131,20 @@ impl DirectoryWindow {
                 format_metadata_modified(entry.modified),
                 self.palette,
             ));
+            if let Some(created) = entry.created {
+                rows.push(metadata_row(
+                    "Created",
+                    format_metadata_modified(created),
+                    self.palette,
+                ));
+            }
+            if let Some(permissions) = entry.permissions {
+                rows.push(metadata_row(
+                    "Permissions",
+                    permissions.label(),
+                    self.palette,
+                ));
+            }
             rows.push(metadata_row("Type", file_type, self.palette));
             if let Some(mime_type) = self
                 .preview

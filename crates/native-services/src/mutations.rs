@@ -10,8 +10,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 /// Typed requests for the small, user-initiated mutations that do not need a
@@ -104,6 +104,16 @@ impl MutationService {
         &self,
         request: explorie_core::FileOperationRequest,
     ) -> ServiceResult<String> {
+        self.start_file_operation_with(request, false)
+    }
+
+    /// Starts an operation, optionally held at its first progress report so
+    /// tests can observe a paused job without racing a fast copy.
+    pub(crate) fn start_file_operation_with(
+        &self,
+        request: explorie_core::FileOperationRequest,
+        start_paused: bool,
+    ) -> ServiceResult<String> {
         // A connected drive's root takes items like any folder; only the
         // root itself is never moved, copied or trashed.
         if request
@@ -128,6 +138,14 @@ impl MutationService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(file_cancellation_key(&job_id), Arc::clone(&cancelled));
+        let gate = Arc::new(PauseGate::default());
+        gate.set(start_paused);
+        self.shared
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(job_id.clone(), Arc::clone(&gate));
+        let pause_cancelled = Arc::clone(&cancelled);
         let guard = ActiveOperation::new(Arc::clone(&self.shared));
         let shared = Arc::clone(&self.shared);
         let events = self.context.events();
@@ -145,6 +163,9 @@ impl MutationService {
                         retryable_sources: Vec::new(),
                         error: None,
                     }));
+                    // Progress is reported between chunks and items, which
+                    // is where a paused operation waits.
+                    gate.wait(&pause_cancelled);
                 });
 
             let event = match operation {
@@ -195,6 +216,27 @@ impl MutationService {
         });
 
         Ok(job_id)
+    }
+
+    /// Pause or resume a running file operation. A paused operation stops at
+    /// its next progress report (between chunks and items) and keeps its
+    /// staged work; cancelling it still works. Returns false when the job
+    /// has already finished.
+    pub fn set_file_operation_paused(&self, job_id: &str, paused: bool) -> bool {
+        let gate = self
+            .shared
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(job_id)
+            .cloned();
+        match gate {
+            Some(gate) => {
+                gate.set(paused);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn cancel_file_operation(&self, job_id: &str) -> bool {
@@ -1463,6 +1505,44 @@ fn remove_job(shared: &SharedState, job_id: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&file_cancellation_key(job_id));
+    shared
+        .pauses
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(job_id);
+}
+
+/// Holds a file operation's worker thread while the operation is paused.
+#[derive(Default)]
+pub(crate) struct PauseGate {
+    paused: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl PauseGate {
+    fn set(&self, paused: bool) {
+        *self
+            .paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = paused;
+        self.changed.notify_all();
+    }
+
+    /// Block while paused. Returns as soon as the operation is resumed or
+    /// cancelled; cancellation is polled, so cancelling needs no gate access.
+    fn wait(&self, cancelled: &AtomicBool) {
+        let mut paused = self
+            .paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *paused && !cancelled.load(Ordering::Relaxed) {
+            paused = self
+                .changed
+                .wait_timeout(paused, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 fn file_cancellation_key(job_id: &str) -> String {
@@ -1977,6 +2057,86 @@ mod tests {
             fs::read_to_string(staged).unwrap(),
             "replacement with a different size"
         );
+    }
+
+    /// Wait for the job's final event, or `None` if none arrives in `wait`.
+    fn final_state(
+        events: &std::sync::mpsc::Receiver<ServiceEvent>,
+        job_id: &str,
+        wait: Duration,
+    ) -> Option<FileOperationState> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+            match events.recv_timeout(remaining) {
+                Ok(ServiceEvent::FileOperation(event))
+                    if event.job_id == job_id && event.state != FileOperationState::Running =>
+                {
+                    return Some(event.state);
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_file_operation_waits_until_it_is_resumed_or_cancelled() {
+        let temp = temp_dir();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        for name in ["first.txt", "second.txt"] {
+            fs::write(source.join(name), name).unwrap();
+        }
+        let services = NativeServices::new(ResourcePaths::test(temp.path()));
+        let events = services.subscribe();
+        let copy = |name: &str| explorie_core::FileOperationRequest {
+            kind: explorie_core::FileOperationKind::Copy,
+            sources: vec![source.join(name)],
+            destination: Some(destination.clone()),
+            conflict_policy: Default::default(),
+        };
+
+        // Held at its first progress report: nothing is published and the
+        // job does not finish.
+        let job = services
+            .mutations
+            .start_file_operation_with(copy("first.txt"), true)
+            .unwrap();
+        assert_eq!(
+            final_state(&events, &job, Duration::from_millis(400)),
+            None,
+            "a paused copy must not finish"
+        );
+        assert!(!destination.join("first.txt").exists());
+        assert!(services.mutations.set_file_operation_paused(&job, false));
+        assert_eq!(
+            final_state(&events, &job, Duration::from_secs(10)),
+            Some(FileOperationState::Completed)
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("first.txt")).unwrap(),
+            "first.txt"
+        );
+        assert!(
+            !services.mutations.set_file_operation_paused(&job, true),
+            "a finished job has nothing to pause"
+        );
+
+        // Cancelling a paused job releases it and leaves nothing behind.
+        let job = services
+            .mutations
+            .start_file_operation_with(copy("second.txt"), true)
+            .unwrap();
+        assert_eq!(final_state(&events, &job, Duration::from_millis(200)), None);
+        assert!(services.mutations.cancel_file_operation(&job));
+        assert_eq!(
+            final_state(&events, &job, Duration::from_secs(10)),
+            Some(FileOperationState::Cancelled)
+        );
+        assert!(!destination.join("second.txt").exists());
     }
 
     #[test]

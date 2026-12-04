@@ -73,6 +73,12 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
+    /// When the item was created, where the filesystem records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<SystemTime>,
+    /// Access permissions, when the item's metadata could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<EntryPermissions>,
     pub hidden: bool,
     pub is_dir: bool,
     pub custom: HashMap<String, serde_json::Value>, // from .explorie.json
@@ -106,6 +112,54 @@ pub struct FileEntry {
     /// extended attributes. Empty elsewhere.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<FinderTag>,
+}
+
+/// An item's access permissions as its metadata reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryPermissions {
+    /// No write access: no write bits on Unix, the read-only attribute on
+    /// Windows.
+    pub readonly: bool,
+    /// The Unix permission bits (the low twelve bits of the mode). `None` on
+    /// Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+impl EntryPermissions {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        let permissions = metadata.permissions();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(permissions.mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        Self {
+            readonly: permissions.readonly(),
+            mode,
+        }
+    }
+
+    /// `rwxr-xr-x (755)` on Unix; "Read-only" or "Read and write" on Windows.
+    pub fn label(&self) -> String {
+        let Some(mode) = self.mode else {
+            return if self.readonly {
+                "Read-only".to_string()
+            } else {
+                "Read and write".to_string()
+            };
+        };
+        let mut symbols = String::with_capacity(9);
+        for shift in [6, 3, 0] {
+            let bits = (mode >> shift) & 0o7;
+            symbols.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+            symbols.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+            symbols.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+        }
+        format!("{symbols} ({:o})", mode & 0o777)
+    }
 }
 
 /// A directory listing together with non-fatal problems met while producing it.
@@ -776,6 +830,8 @@ fn build_file_entry(
         id: entry_id(&path_buf),
         size,
         modified,
+        created: metadata.created().ok(),
+        permissions: Some(EntryPermissions::from_metadata(metadata)),
         hidden: is_dot_hidden(file_name) || has_hidden_flag(metadata),
         is_dir,
         custom,
@@ -806,6 +862,8 @@ fn unreadable_file_entry(
         id: entry_id(&path),
         size: 0,
         modified: SystemTime::UNIX_EPOCH,
+        created: None,
+        permissions: None,
         hidden: is_dot_hidden(file_name),
         is_dir,
         custom,
@@ -1340,6 +1398,8 @@ mod tests {
             path: PathBuf::from("/tmp/foo.txt"),
             size: 1234,
             modified: SystemTime::now(),
+            created: None,
+            permissions: None,
             hidden: false,
             is_dir: false,
             custom: {
@@ -1366,6 +1426,8 @@ mod tests {
             path: PathBuf::from("/tmp/link"),
             size: 0,
             modified: SystemTime::now(),
+            created: None,
+            permissions: None,
             hidden: false,
             is_dir: false,
             custom: HashMap::new(),

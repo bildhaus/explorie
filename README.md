@@ -22,6 +22,7 @@ Key traits:
 Current features:
 
 - **Multiple view modes:** List, Grid, and Finder-style Column views with a terminal preview column.
+- **Sorting:** By name, kind (extension), size, date modified, date created, or any `.explorie.json` custom field, with folders first. The info panel shows when an item was created and its permissions.
 - **Tabbed browsing:** Open multiple directories in tabs (Ctrl/Cmd+T).
 - **File previews:** One Explorie-owned Quick Look experience on Windows and macOS, including selected-set navigation and an index sheet, plus images, embedded audio/video, locally rendered PDFs, highlighted text/code, archive listings, and optional helper-generated previews. On macOS, system Quick Look thumbnails and preview images cover HEIC/HEIF, camera RAW, video, Office and iWork files without extra helpers, and files, folders and apps show their Finder icons.
 - **Finder conventions on macOS:** A native menu bar (including the Services menu), Finder's default shortcuts, application bundles that open like files (with Show Package Contents), folder symlinks you can browse into, Finder tags shown in rows and searchable in smart folders, cloud-only (iCloud/File Provider) items marked and never downloaded just to preview them, and Spotlight-backed searches with a crawler fallback.
@@ -31,7 +32,7 @@ Current features:
 - **Custom metadata:** Read/write `.explorie.json` for custom fields per folder.
 - **Theming:** Dark/light/system themes, accent colors, local font stacks, UI scale, density, and more.
 - **Drag & drop:** Move files between folders with visual feedback.
-- **Safe file operations:** Copies are staged and published without overwriting, cross-volume moves are verified before the source is removed, symbolic links are copied as links, operations work on exFAT/FAT volumes, extraction never merges into an existing folder, replaced items go to the Trash, and interrupted operations can be restored after a crash.
+- **Safe file operations:** Running copies and moves can be paused and resumed from the operations panel. Copies are staged and published without overwriting, cross-volume moves are verified before the source is removed, symbolic links are copied as links, operations work on exFAT/FAT volumes, extraction never merges into an existing folder, replaced items go to the Trash, and interrupted operations can be restored after a crash.
 - **Settings panel:** Comprehensive appearance and behavior customization.
 - **OS integration:** Native window controls and platform file opening.
 - **Persistent Remote Drives:** Reconnect existing rclone remotes as native Windows drive letters or macOS volumes while explorie is running.
