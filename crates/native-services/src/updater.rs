@@ -567,17 +567,24 @@ fn download_installer(
     Ok(())
 }
 
+/// Feeds written bytes to a digest; sha2 0.11 hashers are no longer writers.
+struct DigestWriter<'a>(&'a mut Sha256);
+
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn hash_file(path: &Path) -> ServiceResult<String> {
     let mut file = File::open(path).map_err(ServiceError::from)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(ServiceError::from)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
+    io::copy(&mut file, &mut DigestWriter(&mut hasher)).map_err(ServiceError::from)?;
     Ok(crate::preview::hex_digest(hasher.finalize()))
 }
 
