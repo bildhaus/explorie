@@ -635,6 +635,41 @@ impl DirectoryWindow {
         cx.notify();
     }
 
+    /// Pause the most recent running operation, or resume it if it is paused.
+    pub(crate) fn toggle_pause_latest_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.operations.latest_running_id().map(str::to_string) else {
+            self.status_message = Some("No file operation is running".to_string());
+            cx.notify();
+            return;
+        };
+        self.toggle_operation_pause(&id, cx);
+    }
+
+    /// A paused operation stops at its next progress report and keeps what
+    /// it has staged; Cancel still works while it is paused.
+    pub(crate) fn toggle_operation_pause(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pause = !self
+            .operations
+            .operations()
+            .iter()
+            .any(|operation| operation.id() == id && operation.is_paused());
+        self.status_message = Some(
+            if self.services.mutations.set_file_operation_paused(id, pause)
+                && self.operations.set_paused(id, pause)
+            {
+                if pause {
+                    "Operation paused"
+                } else {
+                    "Operation resumed"
+                }
+            } else {
+                "The operation already finished"
+            }
+            .to_string(),
+        );
+        cx.notify();
+    }
+
     pub(crate) fn retry_latest_operation(&mut self, cx: &mut Context<Self>) {
         if self.undo_ledger.is_processing() || self.mutation.in_progress {
             self.status_message =
@@ -1620,6 +1655,8 @@ impl DirectoryWindow {
                 if count == 1 { "" } else { "s" }
             );
             let (status, status_color) = operation_status_label(operation.status(), self.palette);
+            let paused = operation.is_paused();
+            let status = if paused { "Paused" } else { status };
             let progress_fraction = operation.progress().map_or_else(
                 || {
                     if operation.status() == OperationStatus::Completed {
@@ -1681,6 +1718,7 @@ impl DirectoryWindow {
                 && operation.request().kind != FileOperationKind::Trash;
             let operation_id = operation.id().to_string();
             let cancel_id = operation_id.clone();
+            let pause_id = operation_id.clone();
             let retry_id = operation_id.clone();
             let remove_id = operation_id;
             let show_progress = running || operation.status() == OperationStatus::Completed;
@@ -1741,6 +1779,21 @@ impl DirectoryWindow {
                                     .text_color(status_color)
                                     .child(status),
                             )
+                            .when(running, |header| {
+                                header.child(
+                                    toolbar_button(
+                                        ("pause-operation", index),
+                                        if paused { "Resume" } else { "Pause" },
+                                        rgb(0x3a3f4b),
+                                    )
+                                    .debug_selector(move || format!("pause-operation-{index}"))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_operation_pause(&pause_id, cx)
+                                        },
+                                    )),
+                                )
+                            })
                             .when(running, |header| {
                                 header.child(
                                     toolbar_button(

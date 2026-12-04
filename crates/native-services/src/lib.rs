@@ -446,7 +446,7 @@ pub struct FileOperationEvent {
     pub error: Option<ServiceError>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileOperationState {
     Running,
@@ -562,6 +562,8 @@ pub(crate) struct SharedState {
     pub remote_roots: Mutex<HashSet<String>>,
     pub next_job_id: AtomicU64,
     pub cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Pause gates of running file operations, by job id.
+    pub pauses: Mutex<HashMap<String, Arc<mutations::PauseGate>>>,
     pub active_mutations: AtomicU64,
     pub exit_requested: AtomicBool,
 }
@@ -573,6 +575,7 @@ impl SharedState {
             remote_roots: Mutex::new(HashSet::new()),
             next_job_id: AtomicU64::new(0),
             cancellations: Mutex::new(HashMap::new()),
+            pauses: Mutex::new(HashMap::new()),
             active_mutations: AtomicU64::new(0),
             exit_requested: AtomicBool::new(false),
         }

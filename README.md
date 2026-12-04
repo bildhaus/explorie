@@ -32,7 +32,7 @@ Current features:
 - **Custom metadata:** Read/write `.explorie.json` for custom fields per folder.
 - **Theming:** Dark/light/system themes, accent colors, local font stacks, UI scale, density, and more.
 - **Drag & drop:** Move files between folders with visual feedback.
-- **Safe file operations:** Copies are staged and published without overwriting, cross-volume moves are verified before the source is removed, symbolic links are copied as links, operations work on exFAT/FAT volumes, extraction never merges into an existing folder, replaced items go to the Trash, and interrupted operations can be restored after a crash.
+- **Safe file operations:** Running copies and moves can be paused and resumed from the operations panel. Copies are staged and published without overwriting, cross-volume moves are verified before the source is removed, symbolic links are copied as links, operations work on exFAT/FAT volumes, extraction never merges into an existing folder, replaced items go to the Trash, and interrupted operations can be restored after a crash.
 - **Settings panel:** Comprehensive appearance and behavior customization.
 - **OS integration:** Native window controls and platform file opening.
 - **Persistent Remote Drives:** Reconnect existing rclone remotes as native Windows drive letters or macOS volumes while explorie is running.

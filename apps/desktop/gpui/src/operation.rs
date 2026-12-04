@@ -53,9 +53,15 @@ pub struct OperationRecord {
     completed_items: usize,
     /// Items the user skipped at conflict prompts.
     skipped_items: usize,
+    /// Held by the user with Pause; only meaningful while running.
+    paused: bool,
 }
 
 impl OperationRecord {
+    pub fn is_paused(&self) -> bool {
+        self.paused && self.status == OperationStatus::Running
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -167,6 +173,7 @@ impl OperationQueue {
             total_items,
             completed_items: 0,
             skipped_items: 0,
+            paused: false,
         });
         while self.operations.len() > OPERATION_HISTORY_LIMIT {
             let Some(index) = self
@@ -210,6 +217,21 @@ impl OperationQueue {
     #[cfg(test)]
     pub fn latest(&self) -> Option<&OperationRecord> {
         self.operations.last()
+    }
+
+    /// Record that the user paused or resumed a running operation.
+    pub fn set_paused(&mut self, id: &str, paused: bool) -> bool {
+        match self
+            .operations
+            .iter_mut()
+            .find(|operation| operation.id == id && operation.status == OperationStatus::Running)
+        {
+            Some(operation) => {
+                operation.paused = paused;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn latest_running_id(&self) -> Option<&str> {
@@ -824,6 +846,32 @@ mod tests {
             throttle.progress(start + Duration::from_millis(300)),
             ProgressRedraw::Now
         );
+    }
+
+    #[test]
+    fn pause_applies_only_while_an_operation_is_running() {
+        let mut queue = OperationQueue::default();
+        assert!(!queue.set_paused("job", true), "unknown job");
+        queue.track("job".into(), request());
+        assert!(!queue.operations()[0].is_paused());
+        assert!(queue.set_paused("job", true));
+        assert!(queue.operations()[0].is_paused());
+        assert!(queue.set_paused("job", false));
+        assert!(!queue.operations()[0].is_paused());
+
+        // A paused operation that is cancelled is no longer paused, and a
+        // settled operation cannot be paused.
+        assert!(queue.set_paused("job", true));
+        assert!(queue.apply(FileOperationEvent {
+            job_id: "job".into(),
+            state: FileOperationState::Cancelled,
+            progress: None,
+            result: None,
+            retryable_sources: Vec::new(),
+            error: None,
+        }));
+        assert!(!queue.operations()[0].is_paused());
+        assert!(!queue.set_paused("job", true));
     }
 
     #[test]
