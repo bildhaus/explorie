@@ -12,6 +12,48 @@ fn entry<'a>(entries: &'a [FileEntry], name: &str) -> &'a FileEntry {
         .unwrap_or_else(|| panic!("{name} should be listed"))
 }
 
+#[test]
+fn listings_record_creation_time_and_permissions() {
+    let temp_dir = tempdir().unwrap();
+    let report = temp_dir.path().join("report.txt");
+    fs::write(&report, b"report").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&report, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let entries = list_dir(temp_dir.path()).unwrap();
+    let listed = entry(&entries, "report.txt");
+    let permissions = listed
+        .permissions
+        .expect("readable metadata has permissions");
+    assert!(!permissions.readonly);
+    #[cfg(unix)]
+    assert_eq!(permissions.label(), "rw-r----- (640)");
+    #[cfg(windows)]
+    assert_eq!(permissions.label(), "Read and write");
+    // Creation time is optional: some filesystems do not record one.
+    if let Some(created) = listed.created {
+        assert!(created <= std::time::SystemTime::now());
+    }
+
+    let mut readonly = fs::metadata(&report).unwrap().permissions();
+    readonly.set_readonly(true);
+    fs::set_permissions(&report, readonly).unwrap();
+    let entries = list_dir(temp_dir.path()).unwrap();
+    let permissions = entry(&entries, "report.txt").permissions.unwrap();
+    assert!(permissions.readonly);
+    #[cfg(windows)]
+    assert_eq!(permissions.label(), "Read-only");
+
+    // Let the temporary directory be removed on Windows.
+    let mut writable = fs::metadata(&report).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(&report, writable).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn items_whose_metadata_cannot_be_read_are_still_listed_with_a_warning() {

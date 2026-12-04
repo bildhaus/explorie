@@ -13,6 +13,7 @@ fn entry_at(path: PathBuf, is_dir: bool) -> FileEntry {
         size: 1_234,
         modified: std::time::SystemTime::UNIX_EPOCH,
         created: None,
+        permissions: None,
         hidden: false,
         is_dir,
         custom: std::collections::HashMap::new(),

@@ -39,6 +39,7 @@ fn file_entry(path: PathBuf, size: u64) -> FileEntry {
         size,
         modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         created: None,
+        permissions: None,
         hidden: false,
         is_dir: false,
         custom: std::collections::HashMap::new(),

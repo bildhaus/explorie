@@ -1741,6 +1741,7 @@ mod tests {
             size,
             modified: UNIX_EPOCH + Duration::from_secs(modified),
             created: None,
+            permissions: None,
             hidden,
             is_dir,
             custom: HashMap::new(),

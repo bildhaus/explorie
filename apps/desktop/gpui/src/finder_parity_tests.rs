@@ -638,6 +638,7 @@ fn listed_entry(directory: &Path, name: &str, is_dir: bool, is_package: bool) ->
         size: 0,
         modified: SystemTime::UNIX_EPOCH,
         created: None,
+        permissions: None,
         hidden: false,
         is_dir,
         custom: std::collections::HashMap::new(),

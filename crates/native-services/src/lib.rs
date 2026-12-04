@@ -956,6 +956,7 @@ mod tests {
             size: 1,
             modified: std::time::UNIX_EPOCH,
             created: None,
+            permissions: None,
             hidden: false,
             is_dir: false,
             custom: HashMap::new(),
