@@ -143,6 +143,29 @@ pub(crate) const EDITABLE_SHORTCUTS: &[ShortcutDefinition] = &[
         "File operations",
         "secondary-shift-n",
     ),
+    // Finder's Duplicate. Ctrl+D is the favorite toggle on Windows, where
+    // Explorer has no duplicate key to follow.
+    platform_definition(
+        "file-duplicate",
+        "Duplicate selected items",
+        "File operations",
+        "secondary-shift-d",
+        "secondary-d",
+    ),
+    // Finder's Cmd+Option+C and Explorer's Ctrl+Shift+C already cycle the
+    // archive compression and the conflict policy here.
+    definition(
+        "file-copy-path",
+        "Copy path as text",
+        "File operations",
+        "secondary-alt-shift-c",
+    ),
+    definition(
+        "file-open-terminal",
+        "Open in terminal",
+        "File operations",
+        "secondary-alt-t",
+    ),
     platform_definition(
         "file-rename",
         "Rename selected item",
@@ -825,6 +848,9 @@ pub(crate) fn application_key_bindings_for(
         ),
         KeyBinding::new("secondary-shift-c", CycleConflictPolicy, Some("browser")),
         editable("file-new-folder", Box::new(NewFolder)),
+        editable("file-duplicate", Box::new(DuplicateSelected)),
+        editable("file-copy-path", Box::new(CopyPath)),
+        editable("file-open-terminal", Box::new(OpenTerminal)),
         KeyBinding::new("secondary-alt-n", NewNote, Some("browser")),
         editable("file-rename", Box::new(RenameSelected)),
         KeyBinding::new("secondary-alt-l", NewWebsiteLink, Some("browser")),

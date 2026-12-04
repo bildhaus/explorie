@@ -400,7 +400,11 @@ pub struct ClipboardState {
 pub enum CreatedKind {
     Folder,
     Note,
-    WebsiteLink { url: String },
+    /// An empty file with the name and extension the user typed.
+    File,
+    WebsiteLink {
+        url: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -566,6 +570,7 @@ impl UndoRecord {
         let label = match &kind {
             CreatedKind::Folder => "folder",
             CreatedKind::Note => "note",
+            CreatedKind::File => "file",
             CreatedKind::WebsiteLink { .. } => "website link",
         };
         Self::new(format!("Create {label}"), UndoAction::Create { kind, path })
@@ -759,7 +764,7 @@ fn action_path_bytes(action: &UndoAction) -> usize {
             path_bytes(path)
                 + match kind {
                     CreatedKind::WebsiteLink { url } => url.len(),
-                    CreatedKind::Folder | CreatedKind::Note => 0,
+                    CreatedKind::Folder | CreatedKind::Note | CreatedKind::File => 0,
                 }
         }
         UndoAction::Rename { before, after } => path_bytes(before) + path_bytes(after),

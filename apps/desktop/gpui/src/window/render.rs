@@ -692,6 +692,18 @@ impl Render for DirectoryWindow {
             .on_action(cx.listener(|this, _: &NewNote, _, cx| {
                 this.prompt_new_note(cx);
             }))
+            .on_action(cx.listener(|this, _: &NewFile, _, cx| {
+                this.prompt_new_file(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateSelected, _, cx| {
+                this.duplicate_selected(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
+                this.copy_selected_paths_as_text(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
+                this.open_terminal_here(cx);
+            }))
             .on_action(cx.listener(|this, _: &RenameSelected, _, cx| {
                 if !this.confirm_open_prompt(cx) {
                     this.prompt_rename_selected(cx);

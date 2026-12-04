@@ -14,6 +14,7 @@ pub(crate) mod drag_drop;
 mod entry_icons;
 pub(crate) use entry_icons::EntryVisuals;
 mod finder_tags;
+pub(crate) mod item_actions;
 mod layout;
 pub(crate) use layout::WindowLayout;
 mod lifecycle;

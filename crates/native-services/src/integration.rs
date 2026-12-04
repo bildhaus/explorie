@@ -82,6 +82,14 @@ pub trait PlatformActionsBackend: Send + Sync {
     fn open_with(&self, path: &Path, app_name: &str) -> io::Result<()>;
     fn apps_for_file(&self, path: &Path) -> io::Result<Vec<AppInfo>>;
 
+    /// Open the system terminal with `directory` as its working directory.
+    fn open_terminal(&self, _directory: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Opening a terminal is unavailable on this platform.",
+        ))
+    }
+
     /// Ask the user to pick an application (Open With ▸ Other…). `None`
     /// means the chooser was cancelled.
     fn choose_application(&self) -> io::Result<Option<PathBuf>> {
@@ -125,6 +133,11 @@ impl PlatformActionsBackend for SystemPlatformActionsBackend {
 
     fn apps_for_file(&self, path: &Path) -> io::Result<Vec<AppInfo>> {
         apps_for_file(path)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn open_terminal(&self, directory: &Path) -> io::Result<()> {
+        open_terminal(directory)
     }
 
     #[cfg(target_os = "macos")]
@@ -219,6 +232,22 @@ impl IntegrationService {
             backend
                 .reveal(&path)
                 .map_err(|error| ServiceError::from(error).operation("reveal"))
+        })
+    }
+
+    /// Open the system terminal in `directory`.
+    pub fn open_terminal(&self, directory: PathBuf) -> BlockingTask<()> {
+        let backend = Arc::clone(&self.platform_actions);
+        self.context.spawn_blocking(move || {
+            if !directory.is_dir() {
+                return Err(ServiceError::new(
+                    ErrorCode::InvalidInput,
+                    "A terminal can only be opened in a folder",
+                ));
+            }
+            backend
+                .open_terminal(&directory)
+                .map_err(|error| ServiceError::from(error).operation("open terminal"))
         })
     }
 
@@ -603,6 +632,34 @@ fn reveal(_path: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "Reveal in file manager is not supported on this platform.",
     ))
+}
+
+/// Terminal.app opens a new window in the folder it is handed.
+#[cfg(target_os = "macos")]
+fn open_terminal(directory: &Path) -> io::Result<()> {
+    Command::new("open")
+        .args(["-a", "Terminal"])
+        .arg(directory)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Windows Terminal when it is installed, otherwise a classic console. The
+/// folder is passed as an argument or as the working directory, never through
+/// a shell command line, so no quoting is involved.
+#[cfg(windows)]
+fn open_terminal(directory: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    match Command::new("wt.exe").arg("-d").arg(directory).spawn() {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Command::new("cmd.exe")
+            .current_dir(directory)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map(|_| ()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Finder tags as raw `"Name\n<colorIndex>"` strings; the encoding lives in

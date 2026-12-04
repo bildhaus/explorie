@@ -80,6 +80,7 @@ pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
             item("New Window", CommandId::NewWindow, Box::new(NewWindow)),
             item("New Tab", CommandId::NewTab, Box::new(NewTab)),
             item("New Folder", CommandId::NewFolder, Box::new(NewFolder)),
+            item("New File…", CommandId::NewFile, Box::new(NewFile)),
             MenuItem::separator(),
             item("Open", CommandId::OpenSelected, Box::new(OpenSelected)),
             item(
@@ -93,7 +94,17 @@ pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
             ),
             MenuItem::separator(),
             item("Rename…", CommandId::Rename, Box::new(RenameSelected)),
+            item(
+                "Duplicate",
+                CommandId::Duplicate,
+                Box::new(DuplicateSelected),
+            ),
             item("Compress", CommandId::Compress, Box::new(CreateArchive)),
+            item(
+                "Open in Terminal",
+                CommandId::OpenTerminal,
+                Box::new(OpenTerminal),
+            ),
             MenuItem::separator(),
             item("Move to Trash", CommandId::Trash, Box::new(TrashSelected)),
             item(
@@ -139,6 +150,8 @@ pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::os_action("Copy", MenuCopy, OsAction::Copy),
             MenuItem::os_action("Paste", MenuPaste, OsAction::Paste),
             MenuItem::os_action("Select All", MenuSelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            item("Copy Path", CommandId::CopyPath, Box::new(CopyPath)),
         ]),
         Menu::new("View").items([
             // Finder's order and shortcuts: Icons, List, Columns.

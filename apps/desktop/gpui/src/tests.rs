@@ -209,6 +209,21 @@ pub(crate) fn fixture_dir() -> PathBuf {
 /// on a loaded CI runner can make that work far slower than on a laptop.
 pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The empty-space context menu: create here, paste when the clipboard holds
+/// files, then actions on the folder itself.
+pub(crate) fn empty_space_menu(paste: bool) -> Vec<(ContextMenuAction, bool)> {
+    let mut actions = vec![
+        (ContextMenuAction::NewFolder, false),
+        (ContextMenuAction::NewFile, false),
+    ];
+    if paste {
+        actions.push((ContextMenuAction::Paste, true));
+    }
+    actions.push((ContextMenuAction::OpenTerminal, true));
+    actions.push((ContextMenuAction::CopyPath, false));
+    actions
+}
+
 pub(crate) fn remove_fixture(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -302,7 +317,7 @@ fn minimal_psd(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     bytes
 }
 
-fn absolute_entry(path: PathBuf) -> FileEntry {
+pub(crate) fn absolute_entry(path: PathBuf) -> FileEntry {
     FileEntry {
         id: Uuid::new_v4(),
         path,
@@ -322,7 +337,7 @@ fn absolute_entry(path: PathBuf) -> FileEntry {
     }
 }
 
-fn metadata_entry(path: PathBuf) -> FileEntry {
+pub(crate) fn metadata_entry(path: PathBuf) -> FileEntry {
     let metadata = fs::metadata(&path).unwrap();
     let mut entry = absolute_entry(path);
     entry.size = metadata.len();
@@ -6608,10 +6623,7 @@ fn native_context_menu_matches_core_legacy_actions_across_all_views(cx: &mut Tes
                 .as_ref()
                 .is_some_and(|menu| menu.paths.is_empty())
         );
-        assert_eq!(
-            view.context_menu_actions(),
-            vec![(ContextMenuAction::Paste, false)]
-        );
+        assert_eq!(view.context_menu_actions(), empty_space_menu(true));
     });
     window.simulate_keystrokes("escape");
     window.draw(

@@ -281,6 +281,16 @@ impl MutationService {
         })
     }
 
+    /// Create an empty file named exactly `name` (the extension is the
+    /// caller's), numbered like other new items when the name is taken.
+    pub fn create_file(&self, dir_path: PathBuf, name: String) -> BlockingTask<String> {
+        let guard = ActiveOperation::new(Arc::clone(&self.shared));
+        self.context.spawn_blocking(move || {
+            let _guard = guard;
+            create_file_impl(&dir_path, &name).map_err(ServiceError::from)
+        })
+    }
+
     pub fn create_website_link(
         &self,
         dir_path: PathBuf,
@@ -1304,6 +1314,15 @@ fn create_note_impl(directory: &Path, base_name: &str) -> io::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+fn create_file_impl(directory: &Path, name: &str) -> io::Result<String> {
+    validate_real_directory(directory)?;
+    let name = validate_file_name(name)?;
+    let path = create_unique_path(directory, &name, true, |candidate| {
+        write_new_text_file(candidate, b"")
+    })?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn create_website_link_impl(directory: &Path, base_name: &str, url: &str) -> io::Result<String> {
     validate_real_directory(directory)?;
     let name = validate_file_name(&ensure_extension(base_name, ".url"))?;
@@ -1490,6 +1509,31 @@ mod tests {
             .wait()
             .unwrap();
         assert_eq!(fs::read_to_string(note).unwrap(), "# New Note\n");
+
+        // A new file keeps the typed name and extension, starts empty, and
+        // never replaces a file that is already there.
+        let file = services
+            .mutations
+            .create_file(root.clone(), "data.csv".into())
+            .wait()
+            .unwrap();
+        assert_eq!(Path::new(&file).file_name().unwrap(), "data.csv");
+        assert_eq!(fs::read(&file).unwrap(), b"");
+        fs::write(&file, "kept").unwrap();
+        let second = services
+            .mutations
+            .create_file(root.clone(), "data.csv".into())
+            .wait()
+            .unwrap();
+        assert_ne!(second, file);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
+        assert!(
+            services
+                .mutations
+                .create_file(root.clone(), "bad/name.txt".into())
+                .wait()
+                .is_err()
+        );
         assert!(
             services
                 .mutations

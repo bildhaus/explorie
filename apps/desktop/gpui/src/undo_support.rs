@@ -408,6 +408,7 @@ pub(crate) async fn redo_action(
             let recreated = match &kind {
                 CreatedKind::Folder => services.mutations.create_folder(parent, name).await?,
                 CreatedKind::Note => services.mutations.create_note(parent, name).await?,
+                CreatedKind::File => services.mutations.create_file(parent, name).await?,
                 CreatedKind::WebsiteLink { url } => {
                     services
                         .mutations

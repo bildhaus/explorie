@@ -18,10 +18,17 @@ impl DirectoryWindow {
         };
         let count = menu.paths.len();
         if count == 0 {
-            return self
-                .paste_count()
-                .map(|_| vec![(ContextMenuAction::Paste, false)])
-                .unwrap_or_default();
+            // The empty-space menu acts on the folder being shown.
+            let mut actions = vec![
+                (ContextMenuAction::NewFolder, false),
+                (ContextMenuAction::NewFile, false),
+            ];
+            if self.paste_count().is_some() {
+                actions.push((ContextMenuAction::Paste, true));
+            }
+            actions.push((ContextMenuAction::OpenTerminal, true));
+            actions.push((ContextMenuAction::CopyPath, false));
+            return actions;
         }
 
         let mut actions = Vec::new();
@@ -38,10 +45,15 @@ impl DirectoryWindow {
         }
         actions.push((ContextMenuAction::Copy, false));
         actions.push((ContextMenuAction::Cut, false));
+        actions.push((ContextMenuAction::Duplicate, false));
         actions.push((ContextMenuAction::Trash, false));
 
+        actions.push((ContextMenuAction::CopyPath, true));
         if count == 1 {
-            actions.push((ContextMenuAction::Reveal, true));
+            actions.push((ContextMenuAction::Reveal, false));
+            if menu.target_is_folder && !menu.target_is_package {
+                actions.push((ContextMenuAction::OpenTerminal, false));
+            }
             if !menu.target_is_folder && cfg!(target_os = "macos") {
                 // LaunchServices' handlers (default first), then Other….
                 actions.push((ContextMenuAction::ToggleOpenWith, false));
@@ -172,10 +184,6 @@ impl DirectoryWindow {
         // Files may have been copied in Finder or another window since the
         // clipboard was last read.
         self.refresh_system_clipboard();
-        if self.paste_count().is_none() {
-            self.close_context_menu(cx);
-            return;
-        }
         self.browser.clear_selection();
         self.context_menu.generation = self.context_menu.generation.wrapping_add(1);
         self.context_menu.task = None;
@@ -304,6 +312,20 @@ impl DirectoryWindow {
                 }
             }
             ContextMenuAction::Paste => self.paste(cx),
+            ContextMenuAction::Duplicate => self.duplicate_paths(menu.paths.clone(), cx),
+            ContextMenuAction::CopyPath => {
+                if menu.paths.is_empty() {
+                    self.copy_paths_as_text(vec![self.browser.path().to_path_buf()], cx);
+                } else {
+                    self.copy_paths_as_text(menu.paths.clone(), cx);
+                }
+            }
+            ContextMenuAction::OpenTerminal => {
+                let directory = target.unwrap_or_else(|| self.browser.path().to_path_buf());
+                self.open_terminal_in(directory, cx);
+            }
+            ContextMenuAction::NewFolder => self.prompt_new_folder(cx),
+            ContextMenuAction::NewFile => self.prompt_new_file(cx),
             ContextMenuAction::ToggleOpenWith => unreachable!("handled before menu close"),
         }
     }

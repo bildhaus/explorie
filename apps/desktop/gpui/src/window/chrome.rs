@@ -1169,6 +1169,12 @@ impl DirectoryWindow {
                     this.prompt_new_note(cx);
                 }))
                 .into_any_element(),
+            toolbar_menu_item("new-file", "New File", "file", palette, false)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_toolbar_menu(cx);
+                    this.prompt_new_file(cx);
+                }))
+                .into_any_element(),
             toolbar_menu_item(
                 "new-website-link",
                 "New Website Link",
