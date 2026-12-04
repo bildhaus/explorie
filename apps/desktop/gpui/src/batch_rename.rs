@@ -521,6 +521,7 @@ mod tests {
             path: PathBuf::from("C:/batch").join(name),
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
+            created: None,
             hidden: false,
             is_dir: false,
             custom: HashMap::new(),

@@ -101,6 +101,7 @@ impl Fixture {
             path: path.clone(),
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
+            created: None,
             hidden: false,
             is_dir: false,
             custom: Default::default(),

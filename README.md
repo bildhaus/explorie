@@ -22,6 +22,7 @@ Key traits:
 Current features:
 
 - **Multiple view modes:** List, Grid, and Finder-style Column views with a terminal preview column.
+- **Sorting:** By name, kind (extension), size, date modified, date created, or any `.explorie.json` custom field, with folders first.
 - **Tabbed browsing:** Open multiple directories in tabs (Ctrl/Cmd+T).
 - **File previews:** One Explorie-owned Quick Look experience on Windows and macOS, including selected-set navigation and an index sheet, plus images, embedded audio/video, locally rendered PDFs, highlighted text/code, archive listings, and optional helper-generated previews. On macOS, system Quick Look thumbnails and preview images cover HEIC/HEIF, camera RAW, video, Office and iWork files without extra helpers, and files, folders and apps show their Finder icons.
 - **Finder conventions on macOS:** A native menu bar (including the Services menu), Finder's default shortcuts, application bundles that open like files (with Show Package Contents), folder symlinks you can browse into, Finder tags shown in rows and searchable in smart folders, cloud-only (iCloud/File Provider) items marked and never downloaded just to preview them, and Spotlight-backed searches with a crawler fallback.

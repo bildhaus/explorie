@@ -73,6 +73,9 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
+    /// When the item was created, where the filesystem records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<SystemTime>,
     pub hidden: bool,
     pub is_dir: bool,
     pub custom: HashMap<String, serde_json::Value>, // from .explorie.json
@@ -776,6 +779,7 @@ fn build_file_entry(
         id: entry_id(&path_buf),
         size,
         modified,
+        created: metadata.created().ok(),
         hidden: is_dot_hidden(file_name) || has_hidden_flag(metadata),
         is_dir,
         custom,
@@ -806,6 +810,7 @@ fn unreadable_file_entry(
         id: entry_id(&path),
         size: 0,
         modified: SystemTime::UNIX_EPOCH,
+        created: None,
         hidden: is_dot_hidden(file_name),
         is_dir,
         custom,
@@ -1340,6 +1345,7 @@ mod tests {
             path: PathBuf::from("/tmp/foo.txt"),
             size: 1234,
             modified: SystemTime::now(),
+            created: None,
             hidden: false,
             is_dir: false,
             custom: {
@@ -1366,6 +1372,7 @@ mod tests {
             path: PathBuf::from("/tmp/link"),
             size: 0,
             modified: SystemTime::now(),
+            created: None,
             hidden: false,
             is_dir: false,
             custom: HashMap::new(),

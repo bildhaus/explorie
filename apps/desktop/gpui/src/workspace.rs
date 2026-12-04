@@ -404,9 +404,7 @@ fn legacy_workspace(value: &serde_json::Value, fallback_id: &str, now: u64) -> O
         _ => ViewMode::List,
     };
     let sort_key = match object.get("sortKey").and_then(serde_json::Value::as_str) {
-        Some("size") => SortKey::Size,
-        Some("modified") => SortKey::Modified,
-        Some(custom) => SortKey::custom(custom.to_string()).unwrap_or(SortKey::Name),
+        Some(key) => SortKey::from_storage_key(key.to_string()).unwrap_or(SortKey::Name),
         None => SortKey::Name,
     };
     let sort_direction = match object.get("sortDir").and_then(serde_json::Value::as_str) {

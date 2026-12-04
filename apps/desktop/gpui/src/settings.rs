@@ -592,14 +592,9 @@ impl AppSettings {
             import_bool(&values, key, &mut invalid_keys, |value| *target = value);
         }
         import_enum(&values, "explorie:sortKey", &mut invalid_keys, |value| {
-            settings.view.sort_key = match value {
-                "name" => SortKey::Name,
-                "size" => SortKey::Size,
-                "modified" => SortKey::Modified,
-                custom => match SortKey::custom(custom.to_string()) {
-                    Ok(key) => key,
-                    Err(_) => return false,
-                },
+            settings.view.sort_key = match SortKey::from_storage_key(value.to_string()) {
+                Ok(key) => key,
+                Err(_) => return false,
             };
             true
         });

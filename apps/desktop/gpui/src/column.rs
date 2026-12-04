@@ -288,6 +288,7 @@ mod tests {
             path: parent.join(name),
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
+            created: None,
             hidden: false,
             is_dir: true,
             custom: HashMap::new(),

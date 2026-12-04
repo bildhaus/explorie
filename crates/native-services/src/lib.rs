@@ -952,6 +952,7 @@ mod tests {
             path: PathBuf::from("result.txt"),
             size: 1,
             modified: std::time::UNIX_EPOCH,
+            created: None,
             hidden: false,
             is_dir: false,
             custom: HashMap::new(),
