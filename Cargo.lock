@@ -4072,9 +4072,9 @@ dependencies = [
 
 [[package]]
 name = "karet-pdf"
-version = "0.5.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9e940672ce17c39cf4a7b048ecd8f88d674fa05c3fef41e14c59cf6946df04f"
+checksum = "6704ff5a46a5039b601440599e5f55c38aedf5e102b31885a3a24d90f0c54388"
 dependencies = [
  "hayro",
  "thiserror 2.0.20",
