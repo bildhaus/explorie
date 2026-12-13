@@ -1206,6 +1206,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires verified draft metadata and the previous and candidate versions"]
+    fn candidate_release_discovery() {
+        let previous = std::env::var("EXPLORIE_QA_PREVIOUS_VERSION").unwrap();
+        let candidate = std::env::var("EXPLORIE_QA_CANDIDATE_VERSION").unwrap();
+        let path = std::env::var_os("EXPLORIE_QA_RELEASE_JSON").unwrap();
+        let mut release: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(release["draft"], true);
+        assert_eq!(release["prerelease"], false);
+        assert_eq!(release["tag_name"], format!("v{candidate}"));
+        assert_eq!(release["assets"].as_array().unwrap().len(), 2);
+
+        // Simulate publication in memory only. GitHub replaces the temporary
+        // draft path with the tag when these assets become public.
+        release["draft"] = false.into();
+        let draft_url = regex::Regex::new(
+            r"^https://github\.com/bildhaus/explorie/releases/download/untagged-[a-f0-9]+/",
+        )
+        .unwrap();
+        for asset in release["assets"].as_array_mut().unwrap() {
+            assert_eq!(asset["state"], "uploaded");
+            let url = asset["browser_download_url"].as_str().unwrap();
+            let tagged = format!("{RELEASE_DOWNLOAD_PREFIX}/v{candidate}/");
+            let published = draft_url.replace(url, tagged.as_str());
+            let name = asset["name"].as_str().unwrap();
+            assert_eq!(published, format!("{tagged}{name}"));
+            asset["browser_download_url"] = published.into_owned().into();
+        }
+
+        let bytes = serde_json::to_vec(&release).unwrap();
+        assert!(bytes.len() as u64 <= MAX_RELEASE_METADATA_BYTES);
+        let key = configured_update_key().unwrap();
+        for (platform, suffix) in [
+            (UpdatePlatform::Windows, "windows-x64-setup-unsigned.exe"),
+            (UpdatePlatform::Macos, "macos-arm64.dmg"),
+        ] {
+            let name = format!("explorie-{candidate}-{suffix}");
+            let asset = release["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|asset| asset["name"] == name)
+                .expect("missing candidate installer");
+            let discover =
+                |current| super::discover_update(current, &bytes, platform, key.as_ref());
+            let update = discover(&previous).unwrap().expect("candidate not offered");
+            assert_eq!(update.version, candidate);
+            assert_eq!(update.asset_name, name);
+            assert_eq!(asset["browser_download_url"], update.download_url);
+            assert_eq!(asset["size"], update.size);
+            assert_eq!(asset["digest"], format!("sha256:{}", update.sha256));
+            assert!(discover(&candidate).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn discovers_only_a_newer_exact_platform_asset_with_its_digest() {
         for platform in [UpdatePlatform::Windows, UpdatePlatform::Macos] {
             let name = platform.asset_name("0.2.9");
@@ -1216,11 +1272,14 @@ mod tests {
             assert_eq!(update.version, "0.2.9");
             assert_eq!(update.asset_name, name);
             assert_eq!(update.sha256, "a".repeat(64));
-            assert!(
-                discover_update("0.2.9", &release, platform)
-                    .unwrap()
-                    .is_none()
-            );
+            for installed in ["0.2.9", "0.3.0"] {
+                assert!(
+                    discover_update(installed, &release, platform)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert!(discover_update("0.2.8", b"{", platform).is_err());
         }
     }
 
