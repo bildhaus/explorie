@@ -18,6 +18,7 @@ pub mod audio;
 mod blocking;
 pub mod clipboard;
 mod eject;
+pub mod folder_sync;
 pub mod helper;
 pub mod image_metadata;
 pub mod integration;
@@ -427,6 +428,7 @@ pub enum ServiceEvent {
     FileOperation(FileOperationEvent),
     ArchiveProgress(ArchiveProgressEvent),
     SearchProgress(SearchProgressEvent),
+    InstantIndexChanged,
     RemoteDriveStatus(RemoteDriveStatus),
     RemoteDriveExitBlocked(RemoteDriveExitBlocker),
     MutationIdle,
@@ -450,6 +452,8 @@ pub struct FileOperationEvent {
 #[serde(rename_all = "lowercase")]
 pub enum FileOperationState {
     Running,
+    /// Interrupted by the user to resume from the recovery journal next launch.
+    Deferred,
     Completed,
     Cancelled,
     Failed,
@@ -738,6 +742,7 @@ impl NativeServices {
         platform_actions_backend: Option<Arc<dyn integration::PlatformActionsBackend>>,
     ) -> Self {
         let shared = Arc::new(SharedState::new(context.events()));
+        let watcher = WatcherService::new(context.clone());
         Self {
             audio: match audio_backend {
                 Some(backend) => audio::AudioService::with_backend(context.clone(), backend),
@@ -762,7 +767,7 @@ impl NativeServices {
                     remote_drives::RemoteDriveService::new(context.clone(), Arc::clone(&shared))
                 }
             },
-            search: search::SearchService::new(context.clone()),
+            search: search::SearchService::with_watcher(context.clone(), watcher.clone()),
             updater: updater::UpdateService::new(context.clone()),
             integration: match (finder_tags_backend, platform_actions_backend) {
                 (Some(backend), None) => integration::IntegrationService::with_finder_tags_backend(
@@ -789,7 +794,7 @@ impl NativeServices {
                     )
                 }
             },
-            watcher: watcher::WatcherService::new(context.clone()),
+            watcher,
             plugins: plugins::PluginService::new(context.clone(), Vec::new()),
             context,
         }
@@ -897,6 +902,7 @@ mod tests {
                 processed_bytes: 10,
                 targets: vec![PathBuf::from("destination")],
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: Vec::new(),
             error: None,

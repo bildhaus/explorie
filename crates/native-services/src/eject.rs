@@ -66,7 +66,7 @@ pub(crate) fn eject(volume: &VolumeLocation) -> ServiceResult<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn is_local_volume(path: &str) -> bool {
+pub(crate) fn is_local_volume(path: &str) -> bool {
     let Ok(path) = std::ffi::CString::new(path) else {
         return true;
     };

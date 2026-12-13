@@ -19,6 +19,11 @@ impl DirectoryWindow {
                 "This folder is empty".to_string(),
                 "There are no items in this column.".to_string(),
             )
+        } else if self.search.filters.is_some() {
+            (
+                "No search results".to_string(),
+                "No items match these filters.".to_string(),
+            )
         } else if !query.is_empty() {
             (
                 "No search results".to_string(),
@@ -41,7 +46,7 @@ impl DirectoryWindow {
             )
         };
         let mut actions = Vec::<AnyElement>::new();
-        if !column && !query.is_empty() {
+        if !column && (!query.is_empty() || self.search.filters.is_some()) {
             actions.push(
                 toolbar_button("empty-clear-search", "Clear search", self.palette.control)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -367,6 +372,10 @@ impl DirectoryWindow {
     /// The list's custom columns with their widths, then the Size and
     /// Modified widths; the header and every row share this layout.
     pub(crate) fn list_column_layout(&self) -> (Vec<(String, f32)>, f32, f32) {
+        // Leave the filename and comparison badge readable in a narrow pane.
+        if self.split.is_some() && self.layout.listing_viewport_width < 500.0 {
+            return (Vec::new(), 80.0, 0.0);
+        }
         let columns = self.browser.custom_columns();
         let custom_widths = columns
             .iter()
@@ -492,6 +501,7 @@ impl DirectoryWindow {
                                         .truncate()
                                         .child(file_name(&entry)),
                                 )
+                                .children(this.comparison_badge(&entry, true))
                                 .children(entry_tag_dots(
                                     &entry,
                                     format!("entry-tags-{index}"),
@@ -528,6 +538,7 @@ impl DirectoryWindow {
                             div()
                                 .flex_none()
                                 .w(px(modified_width))
+                                .when(modified_width == 0.0, |cell| cell.hidden())
                                 .px_2()
                                 .truncate()
                                 .text_sm()
@@ -848,6 +859,7 @@ impl DirectoryWindow {
                                     .justify_center()
                                     .gap_1()
                                     .max_w_full()
+                                    .children(this.comparison_badge(&entry, true))
                                     .children(entry_tag_dots(
                                         &entry,
                                         format!("grid-entry-tags-{index}"),
@@ -1280,6 +1292,7 @@ impl DirectoryWindow {
                                         .text_sm()
                                         .child(file_name(&entry)),
                                 )
+                                .children(this.comparison_badge(&entry, true))
                                 .when_some(
                                     this.plugin_entry_decoration(&entry.path),
                                     |row, label| {

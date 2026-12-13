@@ -1,4 +1,4 @@
-use super::is_link_metadata;
+use super::{is_link_metadata, with_relocated_custom_fields};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+mod trashed;
+pub use trashed::TrashedItem;
 
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -61,6 +64,8 @@ pub struct FileOperationResult {
     pub processed_bytes: u64,
     pub targets: Vec<PathBuf>,
     pub target_snapshots: Vec<FileTreeSnapshot>,
+    #[serde(skip)]
+    pub trashed: Vec<TrashedItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -199,6 +204,7 @@ pub fn perform_file_operation_report(
         return trash_sources(request.sources, cancelled, on_progress);
     }
 
+    check_cancelled(cancelled).map_err(empty_operation_failure)?;
     let destination = request.destination.ok_or_else(|| {
         empty_operation_failure(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -337,6 +343,7 @@ pub fn perform_file_operation_report(
         processed_bytes: tracker.progress.processed_bytes,
         targets,
         target_snapshots,
+        trashed: Vec::new(),
     })
 }
 
@@ -348,6 +355,7 @@ fn empty_operation_failure(error: io::Error) -> FileOperationFailure {
             processed_bytes: 0,
             targets: Vec::new(),
             target_snapshots: Vec::new(),
+            trashed: Vec::new(),
         },
     }
 }
@@ -365,6 +373,7 @@ fn tracked_operation_failure<F: FnMut(FileOperationProgress)>(
             processed_bytes: tracker.progress.processed_bytes,
             targets,
             target_snapshots,
+            trashed: Vec::new(),
         },
     }
 }
@@ -417,22 +426,27 @@ fn trash_sources(
         current_path: None,
     };
     on_progress(progress.clone());
-    let trashed_result = |processed_entries| FileOperationResult {
+    let mut receipts = Vec::new();
+    let trashed_result = |processed_entries, trashed| FileOperationResult {
         processed_entries,
         processed_bytes: 0,
         targets: Vec::new(),
         target_snapshots: Vec::new(),
+        trashed,
     };
-    for batch in sources.chunks(TRASH_BATCH_SIZE) {
+    for (batch, originals) in sources
+        .chunks(TRASH_BATCH_SIZE)
+        .zip(locations.chunks(TRASH_BATCH_SIZE))
+    {
         if let Err(error) = check_cancelled(cancelled) {
             return Err(FileOperationFailure {
                 error,
-                partial_result: trashed_result(progress.processed_entries),
+                partial_result: trashed_result(progress.processed_entries, receipts),
             });
         }
         progress.current_path = batch.first().cloned();
         on_progress(progress.clone());
-        if let Err(error) = move_to_trash(batch, TrashPurpose::UserRequest) {
+        if let Err(error) = trashed::move_batch(batch, originals, &mut receipts) {
             // The platform APIs do not say which items were moved before the
             // failure, so ask the filesystem. Trashed items stay recoverable.
             let remaining: Vec<&PathBuf> = batch
@@ -459,7 +473,7 @@ fn trash_sources(
                             first.display()
                         ),
                     ),
-                    partial_result: trashed_result(moved),
+                    partial_result: trashed_result(moved, receipts),
                 });
             }
             tracing::warn!(error = %error, "Trash reported an error but every item was moved");
@@ -470,7 +484,7 @@ fn trash_sources(
     }
     progress.current_path = None;
     on_progress(progress);
-    Ok(trashed_result(total))
+    Ok(trashed_result(total, receipts))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -837,6 +851,75 @@ fn copy_plan<F: FnMut(FileOperationProgress)>(
     result
 }
 
+/// Stage one regular file using the normal platform copy path. The sync
+/// caller checks the staged content and, on replacement, the exact displaced
+/// file before publication. Never fall back to deletion if Trash is unavailable.
+pub fn copy_file_for_sync(
+    source: &Path,
+    target: &Path,
+    cancelled: &AtomicBool,
+    replace: bool,
+    check_stage: impl FnOnce(&Path) -> io::Result<()>,
+    check_backup: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    check_cancelled(cancelled)?;
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || super::is_cloud_placeholder(&metadata) {
+        return Err(io::Error::other("Source is no longer a local file"));
+    }
+    let entry = planned_entry(PathBuf::new(), source, &metadata)?;
+    let mut tracker = ProgressTracker {
+        progress: FileOperationProgress {
+            processed_entries: 0,
+            total_entries: 1,
+            processed_bytes: 0,
+            total_bytes: entry.len,
+            current_path: None,
+        },
+        notify: &mut |_| {},
+    };
+    let stage = temporary_sibling(target, "sync");
+    let result = (|| {
+        copy_file(source, &stage, &entry, cancelled, &mut tracker)?;
+        check_stage(&stage)?;
+        check_cancelled(cancelled)?;
+        if !replace {
+            return rename_noreplace(&stage, target);
+        }
+
+        let holder = temporary_sibling(target, "previous");
+        let backup = holder.join(
+            target
+                .file_name()
+                .ok_or_else(|| io::Error::other("Missing target name"))?,
+        );
+        fs::create_dir(&holder)?;
+        let result = (|| {
+            rename_noreplace(target, &backup)?;
+            let publish = check_backup(&backup)
+                .and_then(|()| check_cancelled(cancelled))
+                .and_then(|()| rename_noreplace(&stage, target));
+            if let Err(error) = publish {
+                return Err(restore_quarantine(&backup, target, error));
+            }
+            move_to_trash(std::slice::from_ref(&backup), TrashPurpose::ReplacedItem).map_err(
+                |error| {
+                    io::Error::other(format!(
+                        "Replacement saved. Trash failed, previous version retained at {}: {error}",
+                        backup.display()
+                    ))
+                },
+            )
+        })();
+        let _ = fs::remove_dir(holder);
+        result
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
+}
+
 fn move_plan<F: FnMut(FileOperationProgress)>(
     plan: &SourcePlan,
     target: &Path,
@@ -845,8 +928,9 @@ fn move_plan<F: FnMut(FileOperationProgress)>(
     tracker: &mut ProgressTracker<'_, F>,
 ) -> io::Result<()> {
     check_cancelled(cancelled)?;
+    let fields = [(plan.source.as_path(), target)];
     if policy != ConflictPolicy::Replace {
-        match rename_noreplace(&plan.source, target) {
+        match with_relocated_custom_fields(fields, || rename_noreplace(&plan.source, target)) {
             Ok(()) => {
                 tracker.completed_plan(plan);
                 return Ok(());
@@ -860,8 +944,9 @@ fn move_plan<F: FnMut(FileOperationProgress)>(
     if policy == ConflictPolicy::Replace {
         match rename_noreplace(&plan.source, &stage) {
             Ok(()) => {
-                let commit =
-                    check_cancelled(cancelled).and_then(|()| commit_stage(&stage, target, policy));
+                let commit = check_cancelled(cancelled).and_then(|()| {
+                    with_relocated_custom_fields(fields, || commit_stage(&stage, target, policy))
+                });
                 if let Err(error) = commit {
                     return Err(restore_quarantine(&stage, &plan.source, error));
                 }
@@ -896,7 +981,7 @@ fn move_plan<F: FnMut(FileOperationProgress)>(
             #[cfg(windows)]
             flush_staged_files(&stage, plan)?;
             check_cancelled(cancelled)?;
-            commit_stage(&stage, target, policy)
+            with_relocated_custom_fields(fields, || commit_stage(&stage, target, policy))
         })();
         if let Err(error) = precommit {
             return Err(restore_quarantine(&quarantine, &plan.source, error));
@@ -1430,7 +1515,7 @@ fn copy_macos_metadata(source: &File, destination: &File) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn open_source_file(path: &Path) -> io::Result<File> {
+pub fn open_source_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .read(true)
@@ -1439,7 +1524,7 @@ fn open_source_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_source_file(path: &Path) -> io::Result<File> {
+pub fn open_source_file(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     OpenOptions::new()
@@ -1449,7 +1534,7 @@ fn open_source_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_source_file(path: &Path) -> io::Result<File> {
+pub fn open_source_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
@@ -1741,7 +1826,7 @@ fn path_exists_no_follow(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+pub fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     let mut path = path.components();
     let mut prefix = prefix.components();
     loop {
@@ -2176,6 +2261,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folder_sync_checks_before_replacing_and_never_deletes_on_trash_failure() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let trash = temp.path().join("trash");
+        fs::write(&source, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        let replace = |valid| {
+            copy_file_for_sync(
+                &source,
+                &target,
+                &AtomicBool::new(false),
+                true,
+                |stage| {
+                    assert_eq!(fs::read(stage)?, b"new");
+                    Ok(())
+                },
+                |backup| {
+                    assert_eq!(fs::read(backup)?, b"old");
+                    if valid {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("stale"))
+                    }
+                },
+            )
+        };
+        assert!(replace(false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(explorie_leftovers(temp.path()).is_empty());
+
+        let fake = FakeTrashGuard::install(&trash, None);
+        replace(true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(trash.join("0-target")).unwrap(), b"old");
+        drop(fake);
+
+        fs::write(&target, "old").unwrap();
+        let error = replace(true).unwrap_err();
+        let holder = &explorie_leftovers(temp.path())[0];
+        assert!(error.to_string().contains(holder));
+        assert_eq!(
+            fs::read(temp.path().join(holder).join("target")).unwrap(),
+            b"old"
+        );
+    }
+
     fn trash_request(sources: Vec<PathBuf>) -> FileOperationRequest {
         FileOperationRequest {
             kind: FileOperationKind::Trash,
@@ -2519,6 +2652,55 @@ mod tests {
         );
         let last = progress.last().unwrap();
         assert_eq!((last.processed_entries, last.total_entries), (2, 2));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trash_undo_tracks_finder_renames_and_never_replaces_an_existing_item() {
+        let temp = tempdir().unwrap();
+        let original = temp.path().join("report.txt");
+        fs::write(&original, b"original").unwrap();
+        let _trash = FakeTrashGuard::install(&temp.path().join(".Trash"), None);
+        let result = perform_file_operation(
+            trash_request(vec![original.clone()]),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let [receipt] = result.trashed.as_slice() else {
+            panic!("missing Trash receipt")
+        };
+        fs::write(&original, b"replacement").unwrap();
+        assert_eq!(
+            receipt.restore().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"replacement");
+        fs::remove_file(&original).unwrap();
+        receipt.restore().unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trash_undo_rejects_a_reused_trash_name() {
+        let temp = tempdir().unwrap();
+        let original = temp.path().join("report.txt");
+        fs::write(&original, b"original").unwrap();
+        let trash = temp.path().join(".Trash");
+        let _guard = FakeTrashGuard::install(&trash, None);
+        let result = perform_file_operation(
+            trash_request(vec![original.clone()]),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let target = trash.join("0-report.txt");
+        fs::rename(&target, trash.join("moved.txt")).unwrap();
+        fs::write(&target, b"unrelated").unwrap();
+        assert!(result.trashed[0].restore().is_err());
+        assert_eq!(fs::read(target).unwrap(), b"unrelated");
+        assert!(!original.exists());
     }
 
     #[test]
@@ -2943,6 +3125,55 @@ mod tests {
             Path::new("Versions/A")
         );
         assert!(progress.iter().all(|update| update.total_entries == 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_volume_move_keeps_fields_on_the_resolved_name() {
+        let _mode = RenameModeGuard::set(RenameMode::CrossDevice);
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("one");
+        let destination = root.join("other-volume");
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, b"new").unwrap();
+        fs::write(destination.join("one"), b"old").unwrap();
+        fs::write(
+            root.join(".explorie.json"),
+            r#"{"one":{"rating":5},"$schema":{"v":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            destination.join(".explorie.json"),
+            r#"{"one":{"rating":1}}"#,
+        )
+        .unwrap();
+
+        let result = perform_file_operation(
+            request(
+                FileOperationKind::Move,
+                &source,
+                &destination,
+                ConflictPolicy::Rename,
+            ),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            crate::entry_for_path(&result.targets[0]).unwrap().custom["rating"],
+            5
+        );
+        assert_eq!(
+            crate::entry_for_path(&destination.join("one"))
+                .unwrap()
+                .custom["rating"],
+            1
+        );
+        let original = crate::read_explorie_document(root).unwrap();
+        assert!(!original.contains_key("one"));
+        assert_eq!(original["$schema"]["v"], 1);
     }
 
     #[cfg(unix)]

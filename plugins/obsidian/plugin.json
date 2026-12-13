@@ -1,7 +1,7 @@
 {
   "id": "obsidian",
   "name": "Obsidian",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "protocolVersion": 1,
   "description": "Recognize vaults and open notes in Obsidian.",
   "executables": {

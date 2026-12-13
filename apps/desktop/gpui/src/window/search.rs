@@ -20,8 +20,7 @@ pub(crate) enum SearchScope {
     Subfolders,
 }
 
-/// A search of a folder's subfolders whose results the listing shows in
-/// place of the folder's own entries.
+/// A recursive or filtered search shown in place of the normal listing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SubfolderSearch {
     pub(crate) root: PathBuf,
@@ -32,13 +31,17 @@ pub(crate) struct SubfolderSearch {
 /// and the smart-folder or subfolder search running with its progress.
 #[derive(Default)]
 pub(crate) struct SearchUi {
+    pub(crate) instant: super::instant::InstantUi,
+    pub(crate) reveal: Option<PathBuf>,
     pub(crate) active: bool,
     pub(crate) task: Option<Task<()>>,
     pub(crate) generation: u64,
     pub(crate) request_id: Option<String>,
     pub(crate) progress: Option<SearchProgressEvent>,
     pub(crate) scope: SearchScope,
-    /// The subfolder search the listing shows, if any.
+    /// Temporary criteria used for both search scopes, independent of saved folders.
+    pub(crate) filters: Option<SearchCriteria>,
+    /// The indexed search the listing shows, if any.
     pub(crate) subfolders: Option<SubfolderSearch>,
     /// A subfolder search waiting for typing to pause.
     pub(crate) debounce: Option<Task<()>>,
@@ -52,17 +55,56 @@ impl DirectoryWindow {
             return Some(folder.criteria().clone());
         }
         let search = self.search.subfolders.as_ref()?;
-        Some(SearchCriteria {
-            name_pattern: Some(search.query.clone()),
+        Some(self.search_criteria(&search.root, &search.query))
+    }
+
+    pub(crate) fn search_criteria(&self, root: &Path, query: &str) -> SearchCriteria {
+        SearchCriteria {
+            name_pattern: (!query.is_empty()).then(|| query.to_string()),
             type_filter: match self.browser.filter() {
                 EntryFilter::All => SearchType::All,
                 EntryFilter::Files => SearchType::Files,
                 EntryFilter::Folders => SearchType::Folders,
             },
-            search_paths: vec![search.root.clone()],
-            recursive: true,
-            ..SearchCriteria::default()
-        })
+            search_paths: vec![root.to_path_buf()],
+            recursive: self.search.scope == SearchScope::Subfolders,
+            ..self.search.filters.clone().unwrap_or_default()
+        }
+    }
+
+    fn needs_indexed_search(&self, query: &str) -> bool {
+        self.browser.active_smart_folder().is_none()
+            && (self.search.filters.is_some()
+                || (self.search.scope == SearchScope::Subfolders && !query.is_empty()))
+    }
+
+    pub(crate) fn apply_search_filters(
+        &mut self,
+        filters: Option<SearchCriteria>,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = match filters.as_ref().map(|criteria| criteria.type_filter) {
+            None => self.settings.view.filter_mode,
+            Some(SearchType::All) => EntryFilter::All,
+            Some(SearchType::Files) => EntryFilter::Files,
+            Some(SearchType::Folders) => EntryFilter::Folders,
+        };
+        if filter != self.browser.filter() {
+            self.browser.set_filter(filter);
+        }
+        self.search.filters = filters.filter(|criteria| {
+            filter != self.settings.view.filter_mode
+                || criteria
+                    != &SearchCriteria {
+                        type_filter: criteria.type_filter,
+                        recursive: criteria.recursive,
+                        ..SearchCriteria::default()
+                    }
+        });
+        self.search.active = true;
+        self.text_input.focus_pending = true;
+        self.start_subfolder_search(cx);
+        cx.notify();
     }
 
     /// Whether the listing holds search results rather than a folder.
@@ -117,10 +159,7 @@ impl DirectoryWindow {
     /// to match the scope and query.
     pub(crate) fn update_subfolder_search(&mut self, cx: &mut Context<Self>) {
         let query = self.browser.search_query().trim().to_string();
-        if self.search.scope != SearchScope::Subfolders
-            || query.is_empty()
-            || self.browser.active_smart_folder().is_some()
-        {
+        if !self.needs_indexed_search(&query) {
             self.end_subfolder_search(true, cx);
             return;
         }
@@ -142,10 +181,8 @@ impl DirectoryWindow {
     pub(crate) fn start_subfolder_search(&mut self, cx: &mut Context<Self>) {
         self.search.debounce = None;
         let query = self.browser.search_query().trim().to_string();
-        if self.search.scope != SearchScope::Subfolders
-            || query.is_empty()
-            || self.browser.active_smart_folder().is_some()
-        {
+        if !self.needs_indexed_search(&query) {
+            self.end_subfolder_search(true, cx);
             return;
         }
         self.search.subfolders = Some(SubfolderSearch {
@@ -172,6 +209,10 @@ impl DirectoryWindow {
     /// entries again (a folder change lists the new folder itself).
     pub(crate) fn end_subfolder_search(&mut self, relist: bool, cx: &mut Context<Self>) {
         self.search.debounce = None;
+        if self.search.filters.take().is_some() {
+            self.browser
+                .restore_search_filter(self.settings.view.filter_mode);
+        }
         if self.search.subfolders.take().is_none() {
             return;
         }
@@ -193,10 +234,7 @@ impl DirectoryWindow {
             return;
         }
         self.search.scope = scope;
-        match scope {
-            SearchScope::Subfolders => self.start_subfolder_search(cx),
-            SearchScope::ThisFolder => self.end_subfolder_search(true, cx),
-        }
+        self.start_subfolder_search(cx);
         // Keep typing in the field after picking a scope.
         if self.search.active {
             self.text_input.focus_pending = true;
@@ -369,7 +407,9 @@ impl DirectoryWindow {
     /// Smart folders carry their own scope, so they don't show it.
     pub(crate) fn render_search_scope_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.browser.active_smart_folder().is_some()
-            || (!self.search.active && self.browser.search_query().is_empty())
+            || (!self.search.active
+                && self.browser.search_query().is_empty()
+                && self.search.filters.is_none())
         {
             return div().into_any_element();
         }
@@ -399,9 +439,10 @@ impl DirectoryWindow {
         div()
             .id("search-scope-bar")
             .debug_selector(|| "search-scope-bar".to_string())
-            .role(Role::RadioGroup)
-            .aria_label("Search scope")
+            .role(Role::Group)
+            .aria_label("Search scope and filters")
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .px_3()
@@ -421,6 +462,35 @@ impl DirectoryWindow {
                 "Include subfolders".to_string(),
                 SearchScope::Subfolders,
             ))
+            .child(
+                toolbar_button(
+                    "search-filters",
+                    "Filters…",
+                    selected_control_color(self.search.filters.is_some(), palette),
+                )
+                .debug_selector(|| "search-filters".to_string())
+                .on_click(cx.listener(|this, _, _, cx| this.open_search_filters(cx))),
+            )
+            .when_some(self.search.filters.as_ref(), |bar, filters| {
+                bar.child(
+                    toolbar_button("search-reset-filters", "Reset filters", palette.control)
+                        .debug_selector(|| "search-reset-filters".to_string())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.apply_search_filters(None, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.muted)
+                        .child(
+                            SmartFolderDraft::new(None, String::new(), filters.clone())
+                                .filter_summary(),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

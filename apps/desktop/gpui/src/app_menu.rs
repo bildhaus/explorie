@@ -51,6 +51,8 @@ pub(crate) struct MenuState {
     pub(crate) show_sidebar: bool,
     pub(crate) favorite: bool,
     pub(crate) multiple_tabs: bool,
+    pub(crate) undo_label: Option<String>,
+    pub(crate) redo_label: Option<String>,
 }
 
 pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
@@ -123,6 +125,11 @@ pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
                 Box::new(ToggleFavorite),
             ),
             MenuItem::separator(),
+            item(
+                "Instant Search…",
+                CommandId::InstantSearch,
+                Box::new(OpenInstantSearch),
+            ),
             item("Find", CommandId::Find, Box::new(FocusSearch)),
             item(
                 "Save Search as Smart Folder…",
@@ -132,14 +139,14 @@ pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
         ]),
         Menu::new("Edit").items([
             command_item(
-                "Undo",
+                state.undo_label.as_deref().unwrap_or("Undo"),
                 CommandId::Undo,
                 Box::new(Undo),
                 Some(OsAction::Undo),
                 state,
             ),
             command_item(
-                "Redo",
+                state.redo_label.as_deref().unwrap_or("Redo"),
                 CommandId::Redo,
                 Box::new(Redo),
                 Some(OsAction::Redo),
@@ -569,6 +576,7 @@ mod tests {
             show_sidebar: true,
             favorite: true,
             multiple_tabs: true,
+            undo_label: Some("Undo Move “demo.txt” to Trash".into()),
             ..MenuState::default()
         };
         let menus = app_menus(&state);
@@ -578,6 +586,7 @@ mod tests {
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>()
         };
+        assert!(labels("Edit").contains(&"Undo Move “demo.txt” to Trash".to_string()));
         assert!(labels("View").contains(&"Hide Hidden Files".to_string()));
         assert!(labels("View").contains(&"Hide Sidebar".to_string()));
         assert!(labels("View").contains(&"Show Preview".to_string()));

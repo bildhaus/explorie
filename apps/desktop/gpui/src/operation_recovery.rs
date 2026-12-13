@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -257,8 +257,12 @@ impl OperationRecoveryStore {
             .iter()
             .map(|source| {
                 let id = Uuid::new_v4().to_string();
-                let mut request = request.clone();
-                request.sources = vec![source.clone()];
+                let request = FileOperationRequest {
+                    sources: vec![source.clone()],
+                    destination: request.destination.clone(),
+                    kind: request.kind,
+                    conflict_policy: request.conflict_policy,
+                };
                 state.entries.push(JournalEntry {
                     id: id.clone(),
                     request,
@@ -280,10 +284,11 @@ impl OperationRecoveryStore {
             return Ok(());
         }
         let mut state = self.lock();
+        let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
         let previous = state.entries.clone();
         state
             .entries
-            .retain(|entry| !ids.iter().any(|id| id == &entry.id));
+            .retain(|entry| !ids.contains(entry.id.as_str()));
         if state.entries.len() != previous.len()
             && let Err(error) = state.persist()
         {
@@ -292,7 +297,7 @@ impl OperationRecoveryStore {
         }
         state
             .interrupted
-            .retain(|operation| !ids.iter().any(|id| id == &operation.id));
+            .retain(|operation| !ids.contains(operation.id.as_str()));
         Ok(())
     }
 
@@ -480,8 +485,13 @@ fn classify_entries<'a>(
         for artifact in &mut operation.artifacts {
             artifact.restorable = kinds.iter().filter(|kind| **kind == artifact.kind).count() == 1
                 && claims[&artifact.path] == 1
+                && !operation.stages.contains(&artifact.path)
                 && matches!(artifact.original.try_exists(), Ok(false));
         }
+        // A replacing move can rename a newly created source into the same
+        // staging namespace as a partial cross-volume copy. The timestamps
+        // overlap, so keep such candidates for review across all retries.
+        operation.stages.retain(|path| !claims.contains_key(path));
     }
     operations
 }
@@ -555,7 +565,6 @@ fn scan_entry(
                 listings
                     .get(destination, "move")
                     .iter()
-                    .filter(|(_, created)| !created_after_recording(*created))
                     .map(|(path, _)| artifact(RecoveryArtifactKind::StagedSource, path, source)),
             );
         }
@@ -752,6 +761,77 @@ mod tests {
         )
         .unwrap();
         ids
+    }
+
+    #[test]
+    fn abrupt_copy_exit_is_recovered_after_restart() {
+        use std::process::{Command, exit};
+        use std::sync::atomic::AtomicBool;
+
+        const CHILD: &str = "EXPLORIE_TEST_INTERRUPTED_COPY_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let copy = request(
+                FileOperationKind::Copy,
+                root.join("source"),
+                root.join("destination"),
+            );
+            let (store, _, _) = OperationRecoveryStore::open(&root);
+            store.unwrap().record(&copy).unwrap();
+            // Stop after the first write, before the staging rename or any
+            // cancellation cleanup. No Rust destructors run in the child.
+            explorie_core::perform_file_operation(copy, &AtomicBool::new(false), |progress| {
+                if progress.processed_bytes > 0 {
+                    exit(73);
+                }
+            })
+            .unwrap();
+            panic!("copy finished without reporting a write");
+        }
+
+        let root = fixture("abrupt-copy");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("first.bin"), vec![1; 2 * 1024 * 1024]).unwrap();
+        fs::write(source.join("second.bin"), vec![2; 2 * 1024 * 1024]).unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operation_recovery::tests::abrupt_copy_exit_is_recovered_after_restart",
+            ])
+            .env(CHILD, &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let target = destination.join("source");
+        assert!(!target.exists());
+        let (store, operations, warning) = OperationRecoveryStore::open(&root);
+        assert!(warning.is_none());
+        let store = store.unwrap();
+        let [operation] = operations.as_slice() else {
+            panic!("expected one interrupted copy")
+        };
+        assert_eq!(operation.disposition(), RecoveryDisposition::SafeToRetry);
+        assert_eq!(operation.stages.len(), 1);
+        let stage = &operation.stages[0];
+        assert_eq!(fs::read_dir(stage).unwrap().count(), 1);
+        let retry = store.claim_for_retry(operation.id()).unwrap().unwrap();
+        retry.prepare_retry().unwrap();
+        assert!(!stage.exists());
+        explorie_core::perform_file_operation(retry.request, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        store.remove(std::slice::from_ref(&operation.id)).unwrap();
+        assert!(!root.join(JOURNAL_FILE).exists());
+        for file in ["first.bin", "second.bin"] {
+            assert_eq!(
+                fs::read(target.join(file)).unwrap(),
+                fs::read(source.join(file)).unwrap()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1126,6 +1206,65 @@ mod tests {
         assert!(artifacts[0].restorable());
         assert_eq!(store.restore_artifacts(&ids[0]).0, 1);
         assert_eq!(fs::read(&replaced_source).unwrap(), b"moved data");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_preserves_a_recent_source_staged_by_another_replacing_move() {
+        let root = fixture("recent-source");
+        let destination = root.join("destination");
+        fs::create_dir(&destination).unwrap();
+        let separate = root.join("separate");
+        fs::create_dir(&separate).unwrap();
+        let other = root.join("other.txt");
+        fs::write(&other, b"other").unwrap();
+        let recently_created = root.join("new.txt");
+        let retry = root.join("retry.txt");
+        fs::write(&recently_created, b"only copy").unwrap();
+        fs::write(&retry, b"retry").unwrap();
+        fs::write(destination.join("new.txt"), b"old").unwrap();
+
+        let mut replacing = request(
+            FileOperationKind::Move,
+            recently_created.clone(),
+            destination.clone(),
+        );
+        replacing.conflict_policy = ConflictPolicy::Replace;
+        let recorded = created(&recently_created) + Duration::from_millis(10);
+        let ids = write_previous_run(
+            &root,
+            vec![
+                (replacing, recorded),
+                (
+                    request(FileOperationKind::Move, retry, destination.clone()),
+                    recorded,
+                ),
+                (
+                    request(FileOperationKind::Move, other, separate.clone()),
+                    recorded,
+                ),
+            ],
+        );
+        let name = stage_name("move");
+        let staged = destination.join(&name);
+        let other_stage = separate.join(&name);
+        fs::write(&other_stage, b"partial").unwrap();
+        fs::rename(&recently_created, &staged).unwrap();
+
+        let (store, operations, _) = OperationRecoveryStore::open(&root);
+        let store = store.unwrap();
+        for id in &ids[1..] {
+            store
+                .claim_for_retry(id)
+                .unwrap()
+                .unwrap()
+                .prepare_retry()
+                .unwrap();
+        }
+        assert!(!other_stage.exists());
+        assert_eq!(fs::read(&staged).unwrap(), b"only copy");
+        assert_eq!(operations[0].artifacts()[0].path(), staged);
+        assert!(!operations[0].artifacts()[0].restorable());
         fs::remove_dir_all(root).unwrap();
     }
 

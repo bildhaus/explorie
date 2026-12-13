@@ -4,12 +4,12 @@ use crate::{
     ServiceContext, ServiceError, ServiceEvent, ServiceResult, SharedState,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -82,6 +82,7 @@ pub struct MutationService {
     context: ServiceContext,
     shared: Arc<SharedState>,
     batch_rename_lock: Arc<Mutex<()>>,
+    transfers: Arc<TransferQueue>,
 }
 
 impl MutationService {
@@ -97,6 +98,7 @@ impl MutationService {
             context,
             shared,
             batch_rename_lock: Arc::new(Mutex::new(())),
+            transfers: Arc::default(),
         }
     }
 
@@ -150,11 +152,22 @@ impl MutationService {
         let shared = Arc::clone(&self.shared);
         let events = self.context.events();
         let task_job_id = job_id.clone();
-        std::thread::spawn(move || {
+        let transfer = request.kind != explorie_core::FileOperationKind::Trash;
+        let queue = self.transfers.clone();
+        let run = move || {
+            let mut last = (0, 0);
+            let mut since = std::time::Instant::now();
             let request_sources = request.sources.clone();
             let operation_kind = request.kind;
             let operation =
                 explorie_core::perform_file_operation_report(request, &cancelled, |progress| {
+                    // A same-volume rename advances both counters without copying bytes.
+                    let bytes = if progress.processed_entries == last.0 {
+                        progress.processed_bytes.saturating_sub(last.1)
+                    } else {
+                        0
+                    };
+                    last = (progress.processed_entries, progress.processed_bytes);
                     events.publish(ServiceEvent::FileOperation(FileOperationEvent {
                         job_id: task_job_id.clone(),
                         state: FileOperationState::Running,
@@ -165,7 +178,8 @@ impl MutationService {
                     }));
                     // Progress is reported between chunks and items, which
                     // is where a paused operation waits.
-                    gate.wait(&pause_cancelled);
+                    gate.wait(&pause_cancelled, bytes, since, &queue.limit);
+                    since = std::time::Instant::now();
                 });
 
             let event = match operation {
@@ -192,7 +206,11 @@ impl MutationService {
                     if failure.error.kind() == io::ErrorKind::Interrupted {
                         FileOperationEvent {
                             job_id: task_job_id.clone(),
-                            state: FileOperationState::Cancelled,
+                            state: if transfer && gate.defer.load(Ordering::Acquire) {
+                                FileOperationState::Deferred
+                            } else {
+                                FileOperationState::Cancelled
+                            },
                             progress: None,
                             result: Some(failure.partial_result),
                             retryable_sources,
@@ -213,8 +231,12 @@ impl MutationService {
             remove_job(&shared, &task_job_id);
             events.publish(ServiceEvent::FileOperation(event));
             drop(guard);
-        });
-
+        };
+        if transfer {
+            self.transfers.enqueue(job_id.clone(), Box::new(run));
+        } else {
+            std::thread::spawn(run);
+        }
         Ok(job_id)
     }
 
@@ -247,10 +269,43 @@ impl MutationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cancelled) = cancellations.get(&file_cancellation_key(job_id)) {
             cancelled.store(true, Ordering::Relaxed);
+            drop(cancellations);
+            self.transfers.cancel_waiting(job_id);
             true
         } else {
             false
         }
+    }
+
+    pub fn transfer_queued(&self, id: &str) -> bool {
+        self.transfers
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|jobs| jobs.iter().any(|(job, _)| job == id))
+    }
+
+    /// Shared across windows. Zero means unlimited.
+    pub fn transfer_limit_mib(&self) -> u64 {
+        self.transfers.limit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_transfer_limit_mib(&self, limit: u64) {
+        self.transfers.limit.store(limit, Ordering::Relaxed);
+    }
+
+    pub fn defer_transfers_and_cancel_all(&self) {
+        for gate in self
+            .shared
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            gate.defer.store(true, Ordering::Release);
+        }
+        self.cancel_all();
     }
 
     pub fn cancel_all(&self) {
@@ -275,6 +330,56 @@ impl MutationService {
         let active = self.active_count() > 0;
         self.shared.exit_requested.store(active, Ordering::Release);
         active
+    }
+
+    pub fn sync_files(
+        &self,
+        plan: Arc<crate::folder_sync::FolderSyncPlan>,
+        selected: Vec<usize>,
+        cancelled: Arc<AtomicBool>,
+        progress: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> BlockingTask<usize> {
+        let shared = Arc::clone(&self.shared);
+        let guard = ActiveOperation::new(Arc::clone(&shared));
+        let job_id = format!("sync-{}", Uuid::new_v4());
+        shared
+            .cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(file_cancellation_key(&job_id), Arc::clone(&cancelled));
+        self.context.spawn_blocking(move || {
+            let _guard = guard;
+            let result = crate::folder_sync::apply_folder_sync(&plan, &selected, &cancelled, |n| {
+                progress.store(n, Ordering::Relaxed);
+            });
+            remove_job(&shared, &job_id);
+            result
+        })
+    }
+
+    pub fn restore_trashed(&self, item: explorie_core::TrashedItem) -> BlockingTask<()> {
+        let shared = Arc::clone(&self.shared);
+        let guard = ActiveOperation::new(Arc::clone(&shared));
+        self.context.spawn_blocking(move || {
+            let _guard = guard;
+            if remote_root(&shared, item.original()) {
+                return Err(ServiceError::new(
+                    ErrorCode::RemoteUnavailable,
+                    "Refusing to restore over a managed remote-drive root",
+                ));
+            }
+            item.restore().map_err(|error| {
+                let mut error = ServiceError::from(error);
+                if error.code != ErrorCode::Conflict {
+                    error.message = format!(
+                        "Could not restore {}. Check the system Trash. {}",
+                        item.original().display(),
+                        error.message
+                    );
+                }
+                error
+            })
+        })
     }
 
     pub fn rename_path(&self, source_path: PathBuf, new_base_name: String) -> BlockingTask<String> {
@@ -521,7 +626,7 @@ fn metadata_is_link(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn is_macos_system_root_alias(path: &Path) -> bool {
+pub(crate) fn is_macos_system_root_alias(path: &Path) -> bool {
     // macOS exposes these immutable, root-owned aliases for compatibility.
     // Paths below them are ordinary local paths; all other link ancestors
     // remain rejected, and a link used as the operation target is still rejected.
@@ -535,7 +640,7 @@ fn is_macos_system_root_alias(path: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_macos_system_root_alias(_path: &Path) -> bool {
+pub(crate) fn is_macos_system_root_alias(_path: &Path) -> bool {
     false
 }
 
@@ -686,11 +791,15 @@ fn rename_path_impl(source: &Path, new_base_name: &str) -> io::Result<String> {
     // rename it in place rather than choosing "name 2".
     let requested = parent.join(&name);
     if is_same_entry(source, &metadata, &requested)? {
-        rename_same_entry(source, &requested)?;
+        explorie_core::with_relocated_custom_fields([(source, requested.as_path())], || {
+            rename_same_entry(source, &requested)
+        })?;
         return Ok(requested.to_string_lossy().into_owned());
     }
     let destination = create_unique_path(parent, &name, true, |candidate| {
-        explorie_core::rename_noreplace(source, candidate)
+        explorie_core::with_relocated_custom_fields([(source, candidate)], || {
+            explorie_core::rename_noreplace(source, candidate)
+        })
     })?;
     Ok(destination.to_string_lossy().into_owned())
 }
@@ -1309,8 +1418,23 @@ fn batch_rename_impl(
         }
     }
 
-    journal.phase = BatchRenameJournalPhase::Finished;
-    write_batch_rename_journal(journal_path, &journal)?;
+    let pairs = plan
+        .iter()
+        .map(|(source, target)| (source.as_path(), target.as_path()));
+    let committing = journal.phase;
+    if let Err(error) = explorie_core::with_relocated_custom_fields(pairs, || {
+        journal.phase = BatchRenameJournalPhase::Finished;
+        write_batch_rename_journal(journal_path, &journal)
+    }) {
+        journal.phase = committing;
+        let rollback =
+            recover_batch_rename(&journal).and_then(|()| remove_batch_rename_journal(journal_path));
+        return Err(batch_rename_error(
+            "custom fields or final journal update",
+            error,
+            rollback,
+        ));
+    }
     if let Err(error) = remove_batch_rename_journal(journal_path) {
         eprintln!(
             "batch rename completed but its finished journal could not be removed at {}: {error}",
@@ -1512,10 +1636,70 @@ fn remove_job(shared: &SharedState, job_id: &str) {
         .remove(job_id);
 }
 
+type TransferTask = Box<dyn FnOnce() + Send>;
+
+/// One worker for all windows. None means idle, Some(empty) means the last
+/// transfer is running. Dequeue and worker shutdown share the same lock.
+#[derive(Default)]
+struct TransferQueue {
+    pending: Mutex<Option<VecDeque<(String, TransferTask)>>>,
+    limit: AtomicU64,
+}
+
+impl TransferQueue {
+    fn enqueue(self: &Arc<Self>, id: String, run: TransferTask) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(jobs) = pending.as_mut() {
+            jobs.push_back((id, run));
+            return;
+        }
+        *pending = Some(VecDeque::new());
+        let queue = self.clone();
+        std::thread::spawn(move || {
+            let mut next = run;
+            loop {
+                next();
+                let mut pending = queue
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match pending.as_mut().and_then(VecDeque::pop_front) {
+                    Some((_, task)) => next = task,
+                    None => {
+                        *pending = None;
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn cancel_waiting(&self, id: &str) {
+        let task = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|jobs| {
+                let index = jobs.iter().position(|(job, _)| job == id)?;
+                jobs.remove(index)
+            });
+        // Already cancelled. Emit the terminal event without touching the
+        // filesystem or waiting behind a paused job.
+        if let Some((_, run)) = task {
+            run();
+        }
+    }
+}
+
 /// Holds a file operation's worker thread while the operation is paused.
 #[derive(Default)]
 pub(crate) struct PauseGate {
     paused: Mutex<bool>,
+    defer: AtomicBool,
     changed: Condvar,
 }
 
@@ -1528,17 +1712,36 @@ impl PauseGate {
         self.changed.notify_all();
     }
 
-    /// Block while paused. Returns as soon as the operation is resumed or
-    /// cancelled; cancellation is polled, so cancelling needs no gate access.
-    fn wait(&self, cancelled: &AtomicBool) {
+    // Backpressure at chunk boundaries. Re-read the rate while waiting
+    // so cancellation, pause and removing the limit take effect promptly.
+    fn wait(
+        &self,
+        cancelled: &AtomicBool,
+        bytes: u64,
+        since: std::time::Instant,
+        limit: &AtomicU64,
+    ) {
         let mut paused = self
             .paused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *paused && !cancelled.load(Ordering::Relaxed) {
+        while !cancelled.load(Ordering::Relaxed) {
+            let mut wait = Duration::from_millis(50);
+            if !*paused {
+                let rate = limit.load(Ordering::Relaxed);
+                if rate == 0 || bytes == 0 {
+                    break;
+                }
+                let budget = Duration::from_secs_f64(bytes as f64 / (rate as f64 * 1_048_576.));
+                let remaining = budget.saturating_sub(since.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                wait = wait.min(remaining);
+            }
             paused = self
                 .changed
-                .wait_timeout(paused, Duration::from_millis(50))
+                .wait_timeout(paused, wait)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
@@ -1563,6 +1766,11 @@ mod tests {
         let root = temp.path().to_path_buf();
         fs::write(root.join("report.txt"), "existing").unwrap();
         fs::write(root.join("draft.txt"), "draft").unwrap();
+        fs::write(
+            root.join(".explorie.json"),
+            r#"{"report.txt":{"id":"existing"},"draft.txt":{"id":"draft"}}"#,
+        )
+        .unwrap();
         let services = NativeServices::new(ResourcePaths::test(&root));
 
         let renamed = services
@@ -1582,6 +1790,13 @@ mod tests {
             fs::read_to_string(root.join("report.txt")).unwrap(),
             "existing"
         );
+
+        let fields: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(".explorie.json")).unwrap()).unwrap();
+        assert_eq!(fields["report.txt"]["id"], "existing");
+        let resolved = Path::new(&renamed).file_name().unwrap().to_str().unwrap();
+        assert_eq!(fields[resolved]["id"], "draft");
+        assert!(fields.get("draft.txt").is_none());
 
         let note = services
             .mutations
@@ -1849,6 +2064,74 @@ mod tests {
     }
 
     #[test]
+    fn custom_fields_follow_rename_swaps_and_round_trips() {
+        let temp = temp_dir();
+        let root = temp.path();
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::write(&first, "A").unwrap();
+        fs::write(&second, "B").unwrap();
+        fs::write(
+            root.join(".explorie.json"),
+            r#"{"first":{"id":"A"},"second":{"id":"B"}}"#,
+        )
+        .unwrap();
+        let services = NativeServices::new(ResourcePaths::test(root));
+        let field = |path: &Path| explorie_core::entry_for_path(path).unwrap().custom["id"].clone();
+        assert_eq!(field(&first), "A");
+        for (source, name) in [(&first, "FIRST"), (&root.join("FIRST"), "first")] {
+            services
+                .mutations
+                .rename_path(source.clone(), name.into())
+                .wait()
+                .unwrap();
+            assert_eq!(field(&root.join(name)), "A");
+        }
+        for (a, b) in [("B", "A"), ("A", "B")] {
+            services
+                .mutations
+                .batch_rename(vec![
+                    BatchRenameItem {
+                        source_path: first.clone(),
+                        new_base_name: "second".into(),
+                    },
+                    BatchRenameItem {
+                        source_path: second.clone(),
+                        new_base_name: "first".into(),
+                    },
+                ])
+                .wait()
+                .unwrap();
+            assert_eq!(field(&first), a);
+            assert_eq!(field(&second), b);
+        }
+    }
+
+    #[test]
+    fn invalid_custom_fields_roll_back_batch_rename() {
+        let temp = temp_dir();
+        let root = temp.path();
+        let source = root.join("first");
+        fs::write(&source, "A").unwrap();
+        fs::write(root.join(".explorie.json"), "{invalid").unwrap();
+        let services = NativeServices::new(ResourcePaths::test(root));
+        let result = services
+            .mutations
+            .batch_rename(vec![BatchRenameItem {
+                source_path: source.clone(),
+                new_base_name: "second".into(),
+            }])
+            .wait();
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(source).unwrap(), "A");
+        assert!(!root.join("second").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".explorie.json")).unwrap(),
+            "{invalid"
+        );
+    }
+
+    #[test]
     fn batch_rename_supports_swaps_without_overwriting() {
         let temp = temp_dir();
         let first = temp.path().join("first.txt");
@@ -2078,6 +2361,87 @@ mod tests {
                 Err(_) => return None,
             }
         }
+    }
+
+    #[test]
+    fn transfers_queue_across_windows_cancel_waiting_and_defer_on_exit() {
+        let temp = temp_dir();
+        let service = NativeServices::new(ResourcePaths::test(temp.path()));
+        let other = service.fork_window_scope();
+        let events = service.subscribe();
+        let destination = temp.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+        let copy = |name: &str| {
+            let path = temp.path().join(name);
+            fs::write(&path, name).unwrap();
+            explorie_core::FileOperationRequest {
+                kind: explorie_core::FileOperationKind::Copy,
+                sources: vec![path],
+                destination: Some(destination.clone()),
+                conflict_policy: Default::default(),
+            }
+        };
+        let first = service
+            .mutations
+            .start_file_operation_with(copy("first"), true)
+            .unwrap();
+        let second = other
+            .mutations
+            .start_file_operation(copy("second"))
+            .unwrap();
+        assert!(service.mutations.transfer_queued(&second));
+        assert!(other.mutations.cancel_file_operation(&second));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            final_state(&events, &second, timeout),
+            Some(FileOperationState::Cancelled)
+        );
+        let third = other.mutations.start_file_operation(copy("third")).unwrap();
+        assert!(service.mutations.transfer_queued(&third));
+        assert_eq!(service.mutations.active_count(), 2);
+        service.mutations.defer_transfers_and_cancel_all();
+        for id in [&first, &third] {
+            assert_eq!(
+                final_state(&events, id, timeout),
+                Some(FileOperationState::Deferred)
+            );
+        }
+        assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn copied_bytes_are_paced_and_removing_the_limit_wakes_the_worker() {
+        let temp = temp_dir();
+        let service = NativeServices::new(ResourcePaths::test(temp.path()));
+        let events = service.subscribe();
+        let source = temp.path().join("file");
+        fs::write(&source, vec![1u8; 8 * 1024 * 1024]).unwrap();
+        let destination = temp.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+        service.mutations.set_transfer_limit_mib(1);
+        let job = service
+            .mutations
+            .start_file_operation(explorie_core::FileOperationRequest {
+                kind: explorie_core::FileOperationKind::Copy,
+                sources: vec![source],
+                destination: Some(destination.clone()),
+                conflict_policy: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(final_state(&events, &job, Duration::from_millis(250)), None);
+        assert!(!destination.join("file").exists());
+        service
+            .fork_window_scope()
+            .mutations
+            .set_transfer_limit_mib(0);
+        assert_eq!(
+            final_state(&events, &job, Duration::from_secs(5)),
+            Some(FileOperationState::Completed)
+        );
+        assert_eq!(
+            fs::metadata(destination.join("file")).unwrap().len(),
+            8 * 1024 * 1024
+        );
     }
 
     #[test]

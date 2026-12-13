@@ -296,6 +296,7 @@ impl DirectoryWindow {
     }
 
     pub(crate) fn path_did_change(&mut self, cx: &mut Context<Self>) {
+        self.search.reveal = None;
         self.close_context_menu(cx);
         self.close_preview(cx);
         self.navigation_ui.breadcrumb_editor = None;
@@ -309,6 +310,7 @@ impl DirectoryWindow {
             self.browser.clear_search();
             self.search.active = false;
         }
+        self.reconcile_split(cx);
         self.apply_active_tab_view_state();
         self.services.search.cancel();
         self.search.generation = self.search.generation.wrapping_add(1);

@@ -202,6 +202,7 @@ pub struct BrowserState {
     /// view of `order`, so a longer query can narrow them without a rescan.
     narrowable_query: Option<String>,
     custom_columns: OnceLock<Vec<String>>,
+    names: OnceLock<HashMap<std::ffi::OsString, usize>>,
     selected_index: OnceLock<Option<usize>>,
     selected: Arc<BTreeSet<PathBuf>>,
     selection_cursor: Option<PathBuf>,
@@ -237,6 +238,7 @@ impl BrowserState {
             visible_entries: Vec::new(),
             narrowable_query: None,
             custom_columns: OnceLock::new(),
+            names: OnceLock::new(),
             selected_index: OnceLock::new(),
             selected: Arc::default(),
             selection_cursor: None,
@@ -305,6 +307,18 @@ impl BrowserState {
 
     pub fn visible_entries(&self) -> &[Arc<FileEntry>] {
         &self.visible_entries
+    }
+
+    /// Build the peer lookup only for a folder being compared.
+    pub(crate) fn named_entry(&self, name: &OsStr) -> Option<&FileEntry> {
+        let names = self.names.get_or_init(|| {
+            self.entries()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| Some((entry.path.file_name()?.to_owned(), index)))
+                .collect()
+        });
+        self.entries().get(*names.get(name)?).map(Arc::as_ref)
     }
 
     pub fn entries(&self) -> &[Arc<FileEntry>] {
@@ -686,6 +700,7 @@ impl BrowserState {
         self.order.invalidate();
         self.narrowable_query = None;
         self.custom_columns = OnceLock::new();
+        self.names = OnceLock::new();
     }
 
     /// Patch the listing with freshly read entries (`None` for a path that no
@@ -957,6 +972,7 @@ impl BrowserState {
         self.visible_entries.clear();
         self.narrowable_query = None;
         self.custom_columns = OnceLock::new();
+        self.names = OnceLock::new();
         self.clear_selection();
     }
 
@@ -1077,6 +1093,7 @@ impl BrowserState {
 
     fn visible_entries_changed(&mut self) {
         self.custom_columns = OnceLock::new();
+        self.names = OnceLock::new();
         self.selected_index = OnceLock::new();
 
         // Walk the listing once instead of scanning it for every selected

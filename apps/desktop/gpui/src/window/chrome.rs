@@ -370,6 +370,16 @@ impl DirectoryWindow {
             .border_b_1()
             .border_color(self.palette.border)
             .bg(self.palette.surface)
+            .child(
+                toolbar_button(
+                    "toggle-split",
+                    "Split",
+                    selected_control_color(self.split.is_some(), palette),
+                )
+                .debug_selector(|| "toggle-split".to_string())
+                .aria_label("Toggle dual panes")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
+            )
             .children(tab_elements)
             .into_any_element()
     }
@@ -1090,6 +1100,7 @@ impl DirectoryWindow {
         let toolbar_button_size = 32.0 * palette.scale * density_scale;
         let popover_top = toolbar_button_size + 4.0;
         let breadcrumbs = self.render_breadcrumbs(compact, cx);
+        let has_search = !self.browser.search_query().is_empty() || self.search.filters.is_some();
         let query_preview: String = self.browser.search_query().chars().take(20).collect();
         let search_label = if query_preview.is_empty() {
             "Search".to_string()
@@ -1098,7 +1109,10 @@ impl DirectoryWindow {
         };
         let wide_plugin_badges = (!compact).then(|| self.render_plugin_badges(cx));
         let compact_plugin_badges = compact.then(|| self.render_plugin_badges(cx));
-        let can_undo = self.undo_ledger.can_undo(SystemTime::now());
+        let now = SystemTime::now();
+        let can_undo = self.undo_ledger.can_undo(now);
+        let undo_label = self.undo_ledger.undo_label(now);
+        let redo_label = self.undo_ledger.redo_label();
         let can_redo = self.undo_ledger.can_redo();
         let current_is_favorite = self.browser.is_favorite(self.browser.path());
         let favorite_label = if current_is_favorite {
@@ -1750,24 +1764,32 @@ impl DirectoryWindow {
             .child(
                 compact_toolbar_button_with_tooltip(
                     "undo",
-                    "Undo",
+                    &undo_label,
                     "undo",
                     palette,
                     false,
                     can_undo,
-                    shortcut_tooltip_text("Undo", &self.settings.shortcut_bindings, "edit-undo"),
+                    shortcut_tooltip_text(
+                        &undo_label,
+                        &self.settings.shortcut_bindings,
+                        "edit-undo",
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
             )
             .child(
                 compact_toolbar_button_with_tooltip(
                     "redo",
-                    "Redo",
+                    &redo_label,
                     "redo",
                     palette,
                     false,
                     can_redo,
-                    shortcut_tooltip_text("Redo", &self.settings.shortcut_bindings, "edit-redo"),
+                    shortcut_tooltip_text(
+                        &redo_label,
+                        &self.settings.shortcut_bindings,
+                        "edit-redo",
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
             )
@@ -1804,7 +1826,11 @@ impl DirectoryWindow {
                             .flex_shrink(1.)
                             .items_center()
                             .gap_1()
-                            .min_w(px(112.0))
+                            .min_w(px(if self.search.active || has_search {
+                                180.0
+                            } else {
+                                112.0
+                            }))
                             .w(px(180.0))
                             .when(compact, |search| search.flex_1())
                             .h(px(toolbar_button_size))
@@ -1847,7 +1873,7 @@ impl DirectoryWindow {
                                     .child(search_label)
                                     .into_any_element()
                             })
-                            .when(!self.browser.search_query().is_empty(), |search| {
+                            .when(has_search, |search| {
                                 search
                                     .child(
                                         compact_toolbar_button(
@@ -1879,16 +1905,18 @@ impl DirectoryWindow {
                                             false,
                                             true,
                                         )
+                                        .debug_selector(|| "save-search".to_string())
                                         .w(px(24.0 * palette.scale))
                                         .h(px(24.0 * palette.scale))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.save_current_search(cx)
                                             }),
                                         ),
                                     )
                             })
-                            .when(self.browser.search_query().is_empty(), |search| {
+                            .when(!has_search, |search| {
                                 search.child(toolbar_icon("search", 14.0, palette.tertiary))
                             }),
                     )
@@ -2017,6 +2045,7 @@ impl DirectoryWindow {
                     .focusable()
                     .tab_stop(true)
                     .w(px(modified_width))
+                    .when(modified_width == 0.0, |cell| cell.hidden())
                     .relative()
                     .flex_none()
                     .px_2()

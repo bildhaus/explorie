@@ -216,14 +216,21 @@ impl DirectoryWindow {
         self.finish_recovery_action(cx);
     }
 
-    pub(crate) fn finish_operation_recovery(&mut self, job_id: &str) -> std::io::Result<()> {
-        let Some(ids) = self.recovery.jobs.get(job_id).cloned() else {
+    pub(crate) fn finish_operation_recovery(
+        &mut self,
+        job_id: &str,
+        remaining: usize,
+    ) -> std::io::Result<()> {
+        let Some(ids) = self.recovery.jobs.get(job_id) else {
             return Ok(());
         };
+        // Journal entries follow source order. Defer only the uncommitted
+        // suffix, which the next launch revalidates before offering retry.
+        let ids = &ids[..ids.len().saturating_sub(remaining)];
         self.recovery
             .store
             .as_ref()
-            .map_or_else(|| Ok(()), |store| store.remove(&ids))?;
+            .map_or_else(|| Ok(()), |store| store.remove(ids))?;
         self.recovery.jobs.remove(job_id);
         Ok(())
     }
@@ -374,6 +381,29 @@ impl DirectoryWindow {
                                 .child(context),
                         )
                     })
+                    .children(
+                        self.recovery
+                            .interrupted
+                            .iter()
+                            .take(RECOVERY_LOCATION_ROWS)
+                            .filter_map(|item| {
+                                let request = item.request();
+                                let source = request.sources.first()?;
+                                let destination = request.destination.as_ref()?;
+                                Some(
+                                    div()
+                                        .text_xs()
+                                        .text_color(self.palette.muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} {} → {}",
+                                            file_operation_label(request.kind),
+                                            source.display(),
+                                            destination.display()
+                                        )),
+                                )
+                            }),
+                    )
                     .children(location_rows)
                     .when(hidden_count > 0, |content| {
                         content.child(

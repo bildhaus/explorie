@@ -7,13 +7,14 @@ use crate::{
 use crate::{ImageMetadata, image_metadata};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use syntect::easy::ScopeRegionIterator;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -191,7 +192,7 @@ pub struct PreviewService {
     context: ServiceContext,
     cache_gate: Arc<RwLock<()>>,
     icon_lock: Arc<Mutex<()>>,
-    thumbnail_locks: Arc<[Mutex<()>; 4]>,
+    thumbnails: Arc<ThumbnailCache>,
     artifact_lock: Arc<Mutex<()>>,
     pdf_lock: Arc<Mutex<()>>,
     helper_generation: Arc<AtomicU64>,
@@ -204,7 +205,7 @@ impl PreviewService {
             context,
             cache_gate: Arc::new(RwLock::new(())),
             icon_lock: Arc::new(Mutex::new(())),
-            thumbnail_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            thumbnails: Arc::default(),
             artifact_lock: Arc::new(Mutex::new(())),
             pdf_lock: Arc::new(Mutex::new(())),
             helper_generation: Arc::new(AtomicU64::new(0)),
@@ -219,7 +220,7 @@ impl PreviewService {
             context: self.context.clone(),
             cache_gate: Arc::clone(&self.cache_gate),
             icon_lock: Arc::clone(&self.icon_lock),
-            thumbnail_locks: Arc::clone(&self.thumbnail_locks),
+            thumbnails: Arc::clone(&self.thumbnails),
             artifact_lock: Arc::clone(&self.artifact_lock),
             pdf_lock: Arc::clone(&self.pdf_lock),
             helper_generation: Arc::new(AtomicU64::new(0)),
@@ -256,11 +257,16 @@ impl PreviewService {
     pub fn clear_cache(&self) -> BlockingTask<()> {
         self.cancel_artifact();
         let directory = self.cache_dir();
+        let thumbnails = Arc::clone(&self.thumbnails);
         let cache_gate = Arc::clone(&self.cache_gate);
         self.context.spawn_blocking(move || {
             let _guard = cache_gate
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *thumbnails
+                .files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             if directory.exists() {
                 fs::remove_dir_all(&directory).map_err(ServiceError::from)?;
             }
@@ -287,21 +293,21 @@ impl PreviewService {
         let cache = self.cache_dir();
         let model_cache = self.model_cache.clone();
         let cache_gate = Arc::clone(&self.cache_gate);
-        let thumbnail_locks = Arc::clone(&self.thumbnail_locks);
+        let thumbnails = Arc::clone(&self.thumbnails);
         let lane = thumbnail_lock_index(&path, max_size);
         self.context.spawn_blocking(move || {
             let _cache_guard = cache_gate
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _thumbnail_guard = thumbnail_locks[lane]
+            let _thumbnail_guard = thumbnails.lanes[lane]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Without `preview-3d`, models take the generic path, which has no
             // thumbnailer for them, so they keep their file icon.
             if cfg!(feature = "preview-3d") && is_model_preview_path(&path) {
-                get_model_thumbnail(&path, max_size, &cache, &model_cache)
+                get_model_thumbnail(&path, max_size, &cache, &model_cache, &thumbnails)
             } else {
-                get_file_thumbnail(&path, max_size, &cache)
+                get_file_thumbnail(&path, max_size, &cache, &thumbnails)
             }
         })
     }
@@ -1635,7 +1641,12 @@ fn is_iwork_document(path: &Path) -> bool {
 /// the rest (video poster frames, PDF, Office, iWork, fonts, USDZ...); FFmpeg
 /// and ImageMagick are the last resort. Cloud placeholders get no thumbnail
 /// because reading them would download them.
-fn get_file_thumbnail(path: &Path, max_size: u32, cache: &Path) -> ServiceResult<Option<PathBuf>> {
+fn get_file_thumbnail(
+    path: &Path,
+    max_size: u32,
+    cache: &Path,
+    thumbnails: &ThumbnailCache,
+) -> ServiceResult<Option<PathBuf>> {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -1686,7 +1697,7 @@ fn get_file_thumbnail(path: &Path, max_size: u32, cache: &Path) -> ServiceResult
             "Native thumbnailer produced an empty image",
         ));
     }
-    prune_thumbnail_cache(cache);
+    thumbnails.record(cache, &output);
     Ok(Some(output))
 }
 
@@ -1882,6 +1893,7 @@ fn get_model_thumbnail(
     max_size: u32,
     cache: &Path,
     model_cache: &ModelPreviewCache,
+    thumbnails: &ThumbnailCache,
 ) -> ServiceResult<Option<PathBuf>> {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return Ok(None);
@@ -1924,7 +1936,7 @@ fn get_model_thumbnail(
         let _ = fs::remove_file(&temporary);
     }
     result?;
-    prune_thumbnail_cache(cache);
+    thumbnails.record(cache, &output);
     Ok(Some(output))
 }
 
@@ -2116,45 +2128,86 @@ fn generate_video_thumbnail(input: &Path, output: &Path, max_size: u32) -> Servi
     })
 }
 
-fn prune_thumbnail_cache(cache: &Path) {
-    static PRUNE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = PRUNE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Ok(entries) = fs::read_dir(cache) else {
-        return;
-    };
-    let mut cached: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            if !name.to_string_lossy().contains("-thumbnail-") {
-                return None;
+/// All windows use one index. Discover existing thumbnails on the first
+/// write after launch, then account for each new file without rescanning
+/// the preview directory on every grid cell.
+#[derive(Default)]
+struct ThumbnailCache {
+    lanes: [Mutex<()>; 4],
+    files: Mutex<Option<ThumbnailFiles>>,
+}
+
+type ThumbnailFiles = HashMap<PathBuf, (SystemTime, u64)>;
+
+impl ThumbnailCache {
+    fn record(&self, cache: &Path, output: &Path) {
+        let mut guard = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let Ok(entries) = fs::read_dir(cache) else {
+                return;
+            };
+            let files = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if !name.contains("-thumbnail-") || !name.ends_with(".png") {
+                        return None;
+                    }
+                    let metadata = entry.metadata().ok()?;
+                    if !metadata.is_file() {
+                        return None;
+                    }
+                    Some((
+                        entry.path(),
+                        (
+                            metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                            metadata.len(),
+                        ),
+                    ))
+                })
+                .collect();
+            *guard = Some(files);
+        }
+        let files = guard.as_mut().unwrap();
+        if let Ok(metadata) = output.metadata() {
+            files.insert(
+                output.to_owned(),
+                (
+                    metadata.modified().unwrap_or_else(|_| SystemTime::now()),
+                    metadata.len(),
+                ),
+            );
+        }
+        let mut total = files.values().map(|(_, size)| *size).sum::<u64>();
+        let protected_after = SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut rescan = false;
+        while files.len() > MAX_THUMBNAIL_ENTRIES || total > MAX_THUMBNAIL_BYTES {
+            let Some((path, &(modified, size))) =
+                files.iter().min_by_key(|(_, (modified, _))| *modified)
+            else {
+                break;
+            };
+            if modified >= protected_after {
+                break;
             }
-            let metadata = entry.metadata().ok()?;
-            Some((
-                entry.path(),
-                metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-                metadata.len(),
-            ))
-        })
-        .collect();
-    cached.sort_by_key(|(_, modified, _)| *modified);
-    let mut total = cached.iter().map(|(_, _, size)| *size).sum::<u64>();
-    let protected_after = std::time::SystemTime::now()
-        .checked_sub(Duration::from_secs(2))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    while cached.len() > MAX_THUMBNAIL_ENTRIES || total > MAX_THUMBNAIL_BYTES {
-        let Some(index) = cached
-            .iter()
-            .position(|(_, modified, _)| *modified < protected_after)
-        else {
-            break;
-        };
-        let (path, _, size) = cached.remove(index);
-        if fs::remove_file(path).is_ok() {
+            let path = path.clone();
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                // A file held open by a viewer must not block other evictions.
+                rescan = true;
+            }
+            files.remove(&path);
             total = total.saturating_sub(size);
+        }
+        if rescan {
+            *guard = None;
         }
     }
 }
@@ -4007,6 +4060,105 @@ mod tests {
                 .filter(|entry| entry.file_name().to_string_lossy().contains(marker))
                 .count()
         })
+    }
+
+    #[test]
+    fn thumbnail_index_observes_limits_and_resets_across_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = PreviewService::new(ServiceContext::new(ResourcePaths::test(temp.path())));
+        let other = service.fork_cancellation_scope();
+        let cache = service.cache_dir();
+        fs::create_dir_all(&cache).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let large = cache.join("old-thumbnail-128.png");
+        let file = File::create(&large).unwrap();
+        file.set_len(MAX_THUMBNAIL_BYTES).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+        let partial = cache.join("other-thumbnail-128.png.encode.tmp");
+        fs::write(&partial, b"partial").unwrap();
+        let photo = temp.path().join("photo.png");
+        write_test_image(&photo, 64, 64, [40, 120, 220, 255]);
+        let first = service
+            .thumbnail(photo.clone(), 128)
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(first.is_file() && partial.is_file());
+        assert!(!large.exists());
+        assert_eq!(
+            other
+                .thumbnails
+                .files
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        other.clear_cache().wait().unwrap();
+        assert!(service.thumbnails.files.lock().unwrap().is_none());
+        assert!(
+            service
+                .thumbnail(photo, 128)
+                .wait()
+                .unwrap()
+                .unwrap()
+                .is_file()
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit populated thumbnail cache benchmark"]
+    fn records_thumbnail_scroll_baseline() {
+        for _ in 0..3 {
+            let temp = tempfile::tempdir().unwrap();
+            let service =
+                PreviewService::new(ServiceContext::new(ResourcePaths::test(temp.path())));
+            let cache = service.cache_dir();
+            fs::create_dir_all(&cache).unwrap();
+            let old = std::time::SystemTime::now() - Duration::from_secs(60);
+            for i in 0..MAX_THUMBNAIL_ENTRIES {
+                File::create(cache.join(format!("{i}-thumbnail-128.png")))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(old))
+                    .unwrap();
+            }
+            let photos: Vec<_> = (0..128)
+                .map(|i| {
+                    let path = temp.path().join(format!("photo-{i}.png"));
+                    write_test_image(&path, 128, 96, [40, 120, 220, 255]);
+                    path
+                })
+                .collect();
+            let start = Instant::now();
+            for photo in &photos {
+                service
+                    .thumbnail(photo.clone(), 128)
+                    .wait()
+                    .unwrap()
+                    .unwrap();
+            }
+            let cold = start.elapsed();
+            let start = Instant::now();
+            for photo in &photos {
+                service
+                    .thumbnail(photo.clone(), 128)
+                    .wait()
+                    .unwrap()
+                    .unwrap();
+            }
+            eprintln!(
+                "128 grid thumbnails with populated cache | new {cold:.2?} | reused {:.2?}",
+                start.elapsed()
+            );
+            assert_eq!(
+                cached_files_containing(&cache, "-thumbnail-"),
+                MAX_THUMBNAIL_ENTRIES
+            );
+        }
     }
 
     #[test]

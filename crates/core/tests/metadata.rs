@@ -293,3 +293,62 @@ fn listings_and_directory_info_do_not_follow_symlinks() {
     assert_eq!(count, 4);
     assert_eq!(size, 3);
 }
+
+#[test]
+fn failed_move_restores_original_sidecar_bytes_and_removes_new_sidecar() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let original = br#"{"one":{"value":123}, "two":{"tags":["a","b"]}}"#;
+    let source = root.join("one");
+    let dest = root.join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(&source, "one").unwrap();
+    fs::write(root.join(".explorie.json"), original).unwrap();
+    let error = explorie_core::with_relocated_custom_fields(
+        [(source.as_path(), dest.join("one").as_path())],
+        || Err(std::io::Error::other("commit failed")),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "commit failed");
+    assert_eq!(fs::read(root.join(".explorie.json")).unwrap(), original);
+    assert!(!dest.join(".explorie.json").exists());
+}
+
+#[test]
+fn move_refuses_to_overwrite_conflicting_or_malformed_custom_fields() {
+    use explorie_core::{
+        ConflictPolicy, FileOperationKind, FileOperationRequest, perform_file_operation,
+    };
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("one");
+    let dest = root.join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(&source, "one").unwrap();
+    let original = r#"{"one":{"value":123}}"#;
+    fs::write(root.join(".explorie.json"), original).unwrap();
+    for conflict in [r#"{"one":{"value":456}}"#, "{malformed"] {
+        fs::write(dest.join(".explorie.json"), conflict).unwrap();
+        let result = perform_file_operation(
+            FileOperationRequest {
+                kind: FileOperationKind::Move,
+                sources: vec![source.clone()],
+                destination: Some(dest.clone()),
+                conflict_policy: ConflictPolicy::Replace,
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert!(source.exists());
+        assert!(!dest.join("one").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".explorie.json")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join(".explorie.json")).unwrap(),
+            conflict
+        );
+    }
+}

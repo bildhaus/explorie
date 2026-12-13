@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use explorie_core::TrashedItem;
 use explorie_native_services::{
     FileOperationEvent, FileOperationProgress, FileOperationRequest, FileOperationResult,
     FileOperationState, FileTreeSnapshot,
@@ -201,7 +202,9 @@ impl OperationQueue {
         operation.status = match event.state {
             FileOperationState::Running => OperationStatus::Running,
             FileOperationState::Completed => OperationStatus::Completed,
-            FileOperationState::Cancelled => OperationStatus::Cancelled,
+            FileOperationState::Deferred | FileOperationState::Cancelled => {
+                OperationStatus::Cancelled
+            }
             FileOperationState::Failed => OperationStatus::Failed,
         };
         operation.result = event.result;
@@ -387,6 +390,17 @@ impl OperationQueue {
         true
     }
 
+    pub fn trashed_count(&self, id: &str) -> u64 {
+        self.operations
+            .iter()
+            .find(|operation| {
+                operation.id == id
+                    && operation.request.kind == explorie_native_services::FileOperationKind::Trash
+            })
+            .and_then(|operation| operation.result.as_ref())
+            .map_or(0, |result| result.processed_entries)
+    }
+
     pub fn take_undo_record(&mut self, id: &str) -> Option<UndoRecord> {
         let operation = self
             .operations
@@ -397,6 +411,9 @@ impl OperationQueue {
         }
         operation.undo_recorded = true;
         let result = operation.result.as_ref()?.clone();
+        if operation.request.kind == explorie_native_services::FileOperationKind::Trash {
+            return UndoRecord::from_file_operation(operation.request.clone(), result);
+        }
         if result.targets.is_empty() {
             return None;
         }
@@ -431,6 +448,9 @@ pub enum CreatedKind {
 
 #[derive(Clone, Debug)]
 pub enum UndoAction {
+    Trash {
+        items: Vec<TrashedItem>,
+    },
     Copy {
         request: FileOperationRequest,
         targets: Vec<PathBuf>,
@@ -513,6 +533,8 @@ fn expected_path(path: PathBuf) -> ExpectedPathState {
 
 fn undo_paths(action: &UndoAction) -> Vec<PathBuf> {
     match action {
+        // The receipt checks the trashed identity and destination on the worker.
+        UndoAction::Trash { .. } => Vec::new(),
         UndoAction::Copy { targets, .. } => targets.clone(),
         UndoAction::Move { pairs, .. } => pairs.iter().map(|(_, target)| target.clone()).collect(),
         UndoAction::Create { path, .. } => vec![path.clone()],
@@ -523,6 +545,10 @@ fn undo_paths(action: &UndoAction) -> Vec<PathBuf> {
 
 fn redo_paths(action: &UndoAction) -> Vec<PathBuf> {
     match action {
+        UndoAction::Trash { items } => items
+            .iter()
+            .map(|item| item.original().to_owned())
+            .collect(),
         UndoAction::Copy {
             request, targets, ..
         } => request
@@ -542,7 +568,6 @@ fn redo_paths(action: &UndoAction) -> Vec<PathBuf> {
 
 #[derive(Clone, Debug)]
 pub struct UndoRecord {
-    description: String,
     created_at: SystemTime,
     bytes: usize,
     expected_paths: Vec<ExpectedPathState>,
@@ -557,75 +582,97 @@ impl UndoRecord {
         if request.conflict_policy == explorie_native_services::ConflictPolicy::Replace {
             return None;
         }
-        let count = request.sources.len();
-        let (description, action) = match request.kind {
-            explorie_native_services::FileOperationKind::Copy if !result.targets.is_empty() => (
-                format!("Copy {count} item(s)"),
-                UndoAction::Copy {
-                    request,
-                    targets: result.targets,
-                    snapshots: result.target_snapshots,
-                },
-            ),
-            explorie_native_services::FileOperationKind::Move
-                if result.targets.len() == request.sources.len() =>
+        use explorie_native_services::FileOperationKind;
+        let action = match request.kind {
+            FileOperationKind::Trash
+                if !result.trashed.is_empty()
+                    && result.trashed.len() as u64 == result.processed_entries =>
             {
+                UndoAction::Trash {
+                    items: result.trashed,
+                }
+            }
+            FileOperationKind::Copy if !result.targets.is_empty() => UndoAction::Copy {
+                request,
+                targets: result.targets,
+                snapshots: result.target_snapshots,
+            },
+            FileOperationKind::Move if result.targets.len() == request.sources.len() => {
                 let pairs = request
                     .sources
                     .iter()
                     .cloned()
                     .zip(result.targets)
                     .collect();
-                (
-                    format!("Move {count} item(s)"),
-                    UndoAction::Move { request, pairs },
-                )
+                UndoAction::Move { request, pairs }
             }
-            explorie_native_services::FileOperationKind::Copy
-            | explorie_native_services::FileOperationKind::Move
-            | explorie_native_services::FileOperationKind::Trash => return None,
+            _ => return None,
         };
-        Some(Self::new(description, action))
+        Some(Self::new(action))
     }
 
     pub fn created(kind: CreatedKind, path: PathBuf) -> Self {
-        let label = match &kind {
-            CreatedKind::Folder => "folder",
-            CreatedKind::Note => "note",
-            CreatedKind::File => "file",
-            CreatedKind::WebsiteLink { .. } => "website link",
-        };
-        Self::new(format!("Create {label}"), UndoAction::Create { kind, path })
+        Self::new(UndoAction::Create { kind, path })
     }
 
     pub fn renamed(before: PathBuf, after: PathBuf) -> Self {
-        Self::new(
-            "Rename item".to_string(),
-            UndoAction::Rename { before, after },
-        )
+        Self::new(UndoAction::Rename { before, after })
     }
 
     pub fn batch_renamed(pairs: Vec<(PathBuf, PathBuf)>) -> Self {
-        let count = pairs.len();
-        Self::new(
-            format!("Rename {count} items"),
-            UndoAction::BatchRename { pairs },
-        )
+        Self::new(UndoAction::BatchRename { pairs })
     }
 
-    fn new(description: String, action: UndoAction) -> Self {
-        let bytes = description.len() + action_path_bytes(&action);
+    fn new(action: UndoAction) -> Self {
         Self {
-            description,
             created_at: SystemTime::now(),
-            bytes,
+            bytes: action_path_bytes(&action),
             expected_paths: undo_paths(&action).into_iter().map(expected_path).collect(),
             action,
         }
     }
 
-    pub fn description(&self) -> &str {
-        &self.description
+    pub fn description(&self) -> String {
+        let name = |path: &Path| {
+            format!(
+                "“{}”",
+                crate::path_label(path).replace(char::is_control, " ")
+            )
+        };
+        let items = |first: Option<&Path>, count| match first {
+            Some(first) if count == 1 => name(first),
+            _ => format!("{count} items"),
+        };
+        let transfer = |verb: &str, request: &FileOperationRequest, first: Option<&Path>| {
+            let subject = items(first, request.sources.len());
+            match request.destination.as_deref() {
+                Some(destination) => format!("{verb} {subject} to {}", name(destination)),
+                None => format!("{verb} {subject}"),
+            }
+        };
+        match &self.action {
+            UndoAction::Trash { items: trashed } => format!(
+                "Move {} to Trash",
+                items(trashed.first().map(TrashedItem::original), trashed.len())
+            ),
+            UndoAction::Copy {
+                request, targets, ..
+            } => transfer("Copy", request, targets.first().map(PathBuf::as_path)),
+            UndoAction::Move { request, pairs } => {
+                transfer("Move", request, pairs.first().map(|(_, to)| to.as_path()))
+            }
+            UndoAction::Create { path, .. } => format!("Create {}", name(path)),
+            UndoAction::Rename { before, after } => {
+                format!("Rename {} to {}", name(before), name(after))
+            }
+            UndoAction::BatchRename { pairs } => format!("Rename {} items", pairs.len()),
+        }
+    }
+
+    pub fn keep_unrestored_items(&mut self, completed: usize) {
+        if let UndoAction::Trash { items } = &mut self.action {
+            items.drain(..completed);
+        }
     }
 
     pub fn validate_expected_paths(&self) -> Result<(), String> {
@@ -695,6 +742,27 @@ impl UndoLedger {
         trim_undo_stack(&mut self.undo);
     }
 
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    pub fn undo_label(&self, now: SystemTime) -> String {
+        if self.can_undo(now) {
+            format!("Undo {}", self.undo.last().unwrap().description())
+        } else {
+            "Undo".into()
+        }
+    }
+
+    pub fn redo_label(&self) -> String {
+        if self.can_redo() {
+            format!("Redo {}", self.redo.last().unwrap().description())
+        } else {
+            "Redo".into()
+        }
+    }
+
     pub fn can_undo(&self, now: SystemTime) -> bool {
         !self.processing
             && self
@@ -761,6 +829,7 @@ impl UndoLedger {
 fn action_path_bytes(action: &UndoAction) -> usize {
     let path_bytes = |path: &PathBuf| path.as_os_str().to_string_lossy().len();
     match action {
+        UndoAction::Trash { items } => items.iter().map(TrashedItem::estimated_bytes).sum(),
         UndoAction::Copy {
             request,
             targets,
@@ -906,6 +975,7 @@ mod tests {
                 processed_bytes: 20,
                 targets: vec![PathBuf::from("destination/source")],
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: Vec::new(),
             error: None,
@@ -936,6 +1006,7 @@ mod tests {
                 processed_bytes: 0,
                 targets: transferred.iter().map(PathBuf::from).collect(),
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: unresolved.iter().map(PathBuf::from).collect(),
             error: Some(ServiceError::new(
@@ -1013,13 +1084,14 @@ mod tests {
                 processed_bytes: 4,
                 targets: vec![PathBuf::from("destination/source")],
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: Vec::new(),
             error: None,
         }));
 
         let record = queue.take_undo_record("job").expect("undo record");
-        assert_eq!(record.description(), "Copy 1 item(s)");
+        assert_eq!(record.description(), "Copy “source” to “destination”");
         assert!(matches!(record.action, UndoAction::Copy { .. }));
         assert!(queue.take_undo_record("job").is_none());
 
@@ -1033,6 +1105,7 @@ mod tests {
                     processed_bytes: 4,
                     targets: vec![PathBuf::from("destination/source")],
                     target_snapshots: Vec::new(),
+                    trashed: Vec::new(),
                 },
             )
             .is_none()
@@ -1045,8 +1118,10 @@ mod tests {
         let mut ledger = UndoLedger::default();
         let first = UndoRecord::created(CreatedKind::Folder, PathBuf::from("first"));
         ledger.push(first);
+        assert_eq!(ledger.undo_label(now), "Undo Create “first”");
         let undone = ledger.begin_undo(now).expect("undoable record");
         ledger.finish_undo(undone, true);
+        assert_eq!(ledger.redo_label(), "Redo Create “first”");
         assert!(ledger.can_redo());
 
         ledger.push(UndoRecord::created(
@@ -1056,6 +1131,7 @@ mod tests {
         assert!(!ledger.can_redo());
         ledger.undo.last_mut().unwrap().created_at = now - UNDO_TIMEOUT;
         assert!(!ledger.can_undo(now));
+        assert_eq!(ledger.undo_label(now), "Undo");
         assert!(ledger.begin_undo(now).is_none());
     }
 
@@ -1096,6 +1172,7 @@ mod tests {
                 processed_bytes: 1,
                 targets: vec![PathBuf::from("destination/source")],
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: Vec::new(),
             error: None,
@@ -1126,6 +1203,7 @@ mod tests {
                 processed_bytes: 5,
                 targets: vec![PathBuf::from("destination/first")],
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: vec![PathBuf::from("second")],
             error: Some(ServiceError::new(ErrorCode::Conflict, "destination exists")),
@@ -1165,6 +1243,7 @@ mod tests {
                 processed_bytes: 0,
                 targets: Vec::new(),
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: vec![PathBuf::from("source")],
             error: Some(ServiceError::new(ErrorCode::Io, "trash failed")),

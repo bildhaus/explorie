@@ -1,7 +1,7 @@
 {
   "id": "syncthing",
   "name": "Syncthing",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "protocolVersion": 1,
   "description": "Recognize synced folders and optionally connect to a local Syncthing instance.",
   "executables": {

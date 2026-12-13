@@ -516,6 +516,30 @@ impl SessionState {
         }
     }
 
+    pub(crate) fn tab_browser(&self, id: TabId) -> Option<&BrowserState> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| &tab.browser)
+    }
+
+    pub(crate) fn tab_browser_mut(&mut self, id: TabId) -> Option<&mut BrowserState> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .map(|tab| &mut tab.browser)
+    }
+
+    /// A tab switch can end a temporary search after the new tab is active.
+    /// Restore the filter on the previous tab as well as any tab forked from it.
+    pub(crate) fn restore_search_filter(&mut self, filter: EntryFilter) {
+        for tab in &mut self.tabs {
+            if tab.browser.filter() != filter {
+                tab.browser.set_filter(filter);
+            }
+        }
+    }
+
     pub fn active_tab_id(&self) -> TabId {
         self.tabs[self.active].id
     }
@@ -1082,7 +1106,7 @@ fn preserved_copy_path(path: &Path) -> PathBuf {
     candidate
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "session path has no parent"))?;

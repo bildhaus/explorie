@@ -15,6 +15,9 @@ use crate::{
     ServiceResult,
 };
 
+mod instant;
+pub use instant::{InstantAction, InstantResults};
+
 const MAX_CONTENT_BYTES: u64 = 5 * 1024 * 1024;
 /// Soft cap: a root with more entries (or Spotlight hits) ends the search
 /// with partial, `truncated` results instead of failing it.
@@ -62,6 +65,9 @@ pub struct SearchCriteria {
     /// older versions can still read saved smart folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Exact .explorie.json field name and a case-insensitive value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_field: Option<(String, String)>,
 }
 
 impl Default for SearchCriteria {
@@ -81,6 +87,7 @@ impl Default for SearchCriteria {
             combine_mode: CombineMode::And,
             exclude_pattern: None,
             tag: None,
+            custom_field: None,
         }
     }
 }
@@ -214,15 +221,24 @@ trait SpotlightBackend: Send + Sync {
 pub struct SearchService {
     context: ServiceContext,
     index: Arc<Mutex<SearchIndex>>,
+    instant: Arc<instant::InstantState>,
+    watcher: crate::WatcherService,
     generation: Arc<AtomicU64>,
     engine: SearchEngine,
 }
 
 impl SearchService {
-    pub(crate) fn new(context: ServiceContext) -> Self {
+    #[cfg(test)]
+    fn new(context: ServiceContext) -> Self {
+        Self::with_watcher(context.clone(), crate::WatcherService::new(context))
+    }
+
+    pub(crate) fn with_watcher(context: ServiceContext, watcher: crate::WatcherService) -> Self {
         Self {
             context,
+            watcher,
             index: Arc::new(Mutex::new(SearchIndex::default())),
+            instant: Arc::default(),
             generation: Arc::new(AtomicU64::new(0)),
             engine: SearchEngine::system(),
         }
@@ -232,6 +248,8 @@ impl SearchService {
         Self {
             context: self.context.clone(),
             index: Arc::clone(&self.index),
+            instant: Arc::clone(&self.instant),
+            watcher: self.watcher.clone(),
             generation: Arc::new(AtomicU64::new(0)),
             engine: self.engine.clone(),
         }
@@ -695,6 +713,7 @@ fn spotlight_query(criteria: &SearchCriteria, content_query: Option<&str>) -> Op
     let checks = [
         name.is_some(),
         tag.is_some(),
+        criteria.custom_field.is_some(),
         criteria.type_filter != SearchType::All,
         !criteria.extensions.is_empty(),
         criteria.size_min.is_some() || criteria.size_max.is_some(),
@@ -907,6 +926,15 @@ fn normalized_extensions(extensions: &[String]) -> HashSet<String> {
         .collect()
 }
 
+fn field_matches(value: &serde_json::Value, expected: &str) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(|item| field_matches(item, expected)),
+        serde_json::Value::String(text) => text.to_lowercase() == expected.to_lowercase(),
+        serde_json::Value::Object(_) => false,
+        scalar => scalar.to_string().eq_ignore_ascii_case(expected),
+    }
+}
+
 fn matches_criteria(
     indexed: &IndexedEntry,
     filters: &Filters<'_>,
@@ -928,7 +956,7 @@ fn matches_criteria(
     if exclude_matcher.is_some_and(|matcher| matcher.matches(&name)) {
         return false;
     }
-    let mut checks = Vec::with_capacity(7);
+    let mut checks = Vec::with_capacity(8);
     if let Some(matcher) = name_matcher {
         checks.push(matcher.matches(&name));
     }
@@ -939,7 +967,20 @@ fn matches_criteria(
             entry
                 .tags
                 .iter()
-                .any(|candidate| candidate.name.to_lowercase() == tag),
+                .any(|candidate| candidate.name.to_lowercase() == tag)
+                || (!cfg!(target_os = "macos")
+                    && entry
+                        .custom
+                        .get("tags")
+                        .is_some_and(|value| field_matches(value, tag))),
+        );
+    }
+    if let Some((key, expected)) = &criteria.custom_field {
+        checks.push(
+            entry
+                .custom
+                .get(key)
+                .is_some_and(|value| field_matches(value, expected)),
         );
     }
     if criteria.type_filter != SearchType::All {
@@ -1293,6 +1334,39 @@ mod tests {
             .unwrap();
         assert_eq!(result.entries.len(), 1);
         assert!(result.entries[0].path.ends_with("alpha.txt"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_fields_filter_by_name_and_value_in_both_scopes() {
+        let root = fixture();
+        fs::write(root.join(".explorie.json"),
+            r#"{"alpha.txt":{"status":"Review","tags":["work","draft"]},"skip.log":{"status":"Reviewed"}}"#).unwrap();
+        fs::write(
+            root.join("nested/.explorie.json"),
+            r#"{"beta.txt":{"status":"review","score":42}}"#,
+        )
+        .unwrap();
+        let service = service(&root);
+        let mut criteria = SearchCriteria {
+            custom_field: Some(("status".into(), "review".into())),
+            search_paths: vec![root.clone()],
+            recursive: false,
+            ..SearchCriteria::default()
+        };
+        let run =
+            |criteria: &SearchCriteria| names(&service.search_blocking(criteria.clone()).unwrap());
+        assert_eq!(run(&criteria), ["alpha.txt"]);
+        criteria.recursive = true;
+        assert_eq!(run(&criteria), ["alpha.txt", "beta.txt"]);
+        criteria.custom_field = Some(("tags".into(), "WORK".into()));
+        assert_eq!(run(&criteria), ["alpha.txt"]);
+        criteria.custom_field = Some(("score".into(), "42".into()));
+        assert_eq!(run(&criteria), ["beta.txt"]);
+        criteria.combine_mode = CombineMode::Or;
+        criteria.name_pattern = Some("alpha".into());
+        assert_eq!(spotlight_query(&criteria, None), None);
+        assert_eq!(run(&criteria), ["alpha.txt", "beta.txt"]);
         fs::remove_dir_all(root).unwrap();
     }
 

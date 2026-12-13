@@ -85,6 +85,7 @@ impl DirectoryWindow {
                 self.search_query_did_change(cx);
             }
             Some(TextInputTarget::ControlQuery) => match self.overlay.surface {
+                ControlSurface::InstantSearch => self.update_instant_query(value, cx),
                 ControlSurface::SmartFolders => self.update_smart_folder_query(value, cx),
                 ControlSurface::BatchRename => {
                     self.overlay.query.clone_from(&value);
@@ -161,6 +162,7 @@ impl DirectoryWindow {
     pub(crate) fn ensure_native_text_input(&mut self, cx: &mut Context<Self>) {
         let control_input_needed = match self.overlay.surface {
             ControlSurface::CommandPalette
+            | ControlSurface::InstantSearch
             | ControlSurface::Shortcuts
             | ControlSurface::Workspaces => true,
             ControlSurface::SmartFolders => self.smart_folder_editor.is_some(),
@@ -168,7 +170,9 @@ impl DirectoryWindow {
             ControlSurface::BatchRename => self.batch_rename.as_ref().is_some_and(|editor| {
                 !matches!(editor.mode, BatchRenameMode::Case | BatchRenameMode::Number)
             }),
-            ControlSurface::Closed | ControlSurface::Diagnostics => false,
+            ControlSurface::Closed | ControlSurface::Diagnostics | ControlSurface::FolderSync => {
+                false
+            }
         };
         // Like Finder, renaming a file starts with its name selected but not
         // its extension; a folder's whole name is selected.
@@ -289,6 +293,14 @@ impl DirectoryWindow {
                     editor.field.placeholder(platform),
                     editor.field.label(platform),
                 ),
+                (ControlSurface::InstantSearch, _) => {
+                    ("Search indexed filenames…", "Instant Search")
+                }
+                (ControlSurface::SmartFolders, _) => self
+                    .smart_folder_editor
+                    .as_ref()
+                    .map(|editor| (editor.field.hint(), editor.field.label()))
+                    .unwrap_or_default(),
                 _ => ("Type to filter…", "Filter or edit value"),
             };
             Some((

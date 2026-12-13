@@ -13,6 +13,7 @@ pub(crate) enum SmartFolderField {
     Extensions,
     ContentSearch,
     Tag,
+    CustomField,
     SizeMin,
     SizeMax,
     ModifiedAfter,
@@ -20,7 +21,7 @@ pub(crate) enum SmartFolderField {
 }
 
 impl SmartFolderField {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Name,
         Self::SearchPaths,
         Self::NamePattern,
@@ -28,6 +29,17 @@ impl SmartFolderField {
         Self::Extensions,
         Self::ContentSearch,
         Self::Tag,
+        Self::CustomField,
+        Self::SizeMin,
+        Self::SizeMax,
+        Self::ModifiedAfter,
+        Self::ModifiedBefore,
+    ];
+
+    pub(crate) const FILTERS: [Self; 7] = [
+        Self::Extensions,
+        Self::Tag,
+        Self::CustomField,
         Self::SizeMin,
         Self::SizeMax,
         Self::ModifiedAfter,
@@ -43,6 +55,7 @@ impl SmartFolderField {
             Self::Extensions => "Extensions",
             Self::ContentSearch => "Contains text",
             Self::Tag => "Tag",
+            Self::CustomField => "Custom field",
             Self::SizeMin => "Minimum size",
             Self::SizeMax => "Maximum size",
             Self::ModifiedAfter => "Modified after",
@@ -58,7 +71,9 @@ impl SmartFolderField {
             Self::ExcludePattern => "Names matching this are omitted",
             Self::Extensions => "Comma-separated, for example: rs, md, txt",
             Self::ContentSearch => "Local text files up to 5 MB",
-            Self::Tag => "A Finder tag name, for example: Work",
+            Self::Tag if cfg!(target_os = "macos") => "Finder tag, e.g. Work",
+            Self::Tag => "A tag from .explorie.json, e.g. Work",
+            Self::CustomField => "Field=value, e.g. status=review",
             Self::SizeMin | Self::SizeMax => "Bytes; leave empty for no limit",
             Self::ModifiedAfter | Self::ModifiedBefore => "YYYY-MM-DD; leave empty for no limit",
         }
@@ -73,6 +88,7 @@ impl SmartFolderField {
             Self::Extensions => "smart-folder-field-extensions",
             Self::ContentSearch => "smart-folder-field-content",
             Self::Tag => "smart-folder-field-tag",
+            Self::CustomField => "smart-folder-field-custom",
             Self::SizeMin => "smart-folder-field-size-min",
             Self::SizeMax => "smart-folder-field-size-max",
             Self::ModifiedAfter => "smart-folder-field-modified-after",
@@ -80,13 +96,13 @@ impl SmartFolderField {
         }
     }
 
-    pub(crate) fn offset(self, delta: isize) -> Self {
-        let index = Self::ALL
+    pub(crate) fn offset(self, delta: isize, fields: &[Self]) -> Self {
+        let index = fields
             .iter()
             .position(|field| *field == self)
             .expect("smart-folder field belongs to ALL");
-        let next = index.saturating_add_signed(delta).min(Self::ALL.len() - 1);
-        Self::ALL[next]
+        let next = index.saturating_add_signed(delta).min(fields.len() - 1);
+        fields[next]
     }
 }
 
@@ -101,6 +117,8 @@ pub(crate) struct SmartFolderDraft {
     pub(crate) extensions: String,
     pub(crate) content_search: String,
     pub(crate) tag: String,
+    pub(crate) custom_field: String,
+    pub(crate) filters_only: bool,
     pub(crate) size_min: String,
     pub(crate) size_max: String,
     pub(crate) modified_after: String,
@@ -128,6 +146,11 @@ impl SmartFolderDraft {
             extensions: criteria.extensions.join(", "),
             content_search: criteria.content_search.unwrap_or_default(),
             tag: criteria.tag.unwrap_or_default(),
+            custom_field: criteria
+                .custom_field
+                .map(|(key, value)| format!("{key}={value}"))
+                .unwrap_or_default(),
+            filters_only: false,
             size_min: optional_number(criteria.size_min),
             size_max: optional_number(criteria.size_max),
             modified_after: optional_date(criteria.modified_after),
@@ -149,6 +172,14 @@ impl SmartFolderDraft {
             }
     }
 
+    pub(crate) fn fields(&self) -> &'static [SmartFolderField] {
+        if self.filters_only {
+            &SmartFolderField::FILTERS
+        } else {
+            &SmartFolderField::ALL
+        }
+    }
+
     pub(crate) fn value(&self, field: SmartFolderField) -> &str {
         match field {
             SmartFolderField::Name => &self.name,
@@ -158,6 +189,7 @@ impl SmartFolderDraft {
             SmartFolderField::Extensions => &self.extensions,
             SmartFolderField::ContentSearch => &self.content_search,
             SmartFolderField::Tag => &self.tag,
+            SmartFolderField::CustomField => &self.custom_field,
             SmartFolderField::SizeMin => &self.size_min,
             SmartFolderField::SizeMax => &self.size_max,
             SmartFolderField::ModifiedAfter => &self.modified_after,
@@ -174,6 +206,7 @@ impl SmartFolderDraft {
             SmartFolderField::Extensions => self.extensions = value,
             SmartFolderField::ContentSearch => self.content_search = value,
             SmartFolderField::Tag => self.tag = value,
+            SmartFolderField::CustomField => self.custom_field = value,
             SmartFolderField::SizeMin => self.size_min = value,
             SmartFolderField::SizeMax => self.size_max = value,
             SmartFolderField::ModifiedAfter => self.modified_after = value,
@@ -204,6 +237,28 @@ impl SmartFolderDraft {
             ));
         }
 
+        let mut criteria = self.validate_filters()?;
+        criteria.search_paths = search_paths;
+        Ok((name, criteria))
+    }
+
+    pub(crate) fn filter_summary(&self) -> String {
+        let mut summary = Vec::new();
+        match self.type_filter {
+            SearchType::Files => summary.push("Files".to_string()),
+            SearchType::Folders => summary.push("Folders".to_string()),
+            SearchType::All => {}
+        }
+        for field in SmartFolderField::FILTERS {
+            let value = self.value(field);
+            if !value.is_empty() {
+                summary.push(format!("{}: {value}", field.label()));
+            }
+        }
+        summary.join(" · ")
+    }
+
+    pub(crate) fn validate_filters(&self) -> Result<SearchCriteria, String> {
         let name_pattern = optional_text(&self.name_pattern);
         let exclude_pattern = optional_text(&self.exclude_pattern);
         if self.name_regex {
@@ -242,6 +297,18 @@ impl SmartFolderDraft {
             return Err("Tag names cannot contain line breaks or control characters".to_string());
         }
 
+        let custom_field = if self.custom_field.trim().is_empty() {
+            None
+        } else {
+            let (key, value) = self
+                .custom_field
+                .split_once('=')
+                .map(|(key, value)| (key.trim(), value.trim()))
+                .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+                .ok_or("Enter a field and value, e.g. status=review")?;
+            Some((key.to_string(), value.to_string()))
+        };
+
         let size_min = optional_u64(&self.size_min, "Minimum size")?;
         let size_max = optional_u64(&self.size_max, "Maximum size")?;
         if matches!((size_min, size_max), (Some(minimum), Some(maximum)) if minimum > maximum) {
@@ -255,25 +322,23 @@ impl SmartFolderDraft {
             return Err("Modified-after date cannot follow modified-before date".to_string());
         }
 
-        Ok((
-            name,
-            SearchCriteria {
-                name_pattern,
-                name_regex: self.name_regex,
-                extensions,
-                type_filter: self.type_filter,
-                size_min,
-                size_max,
-                modified_after,
-                modified_before,
-                content_search: optional_text(&self.content_search),
-                search_paths,
-                recursive: self.recursive,
-                combine_mode: self.combine_mode,
-                exclude_pattern,
-                tag,
-            },
-        ))
+        Ok(SearchCriteria {
+            name_pattern,
+            name_regex: self.name_regex,
+            extensions,
+            type_filter: self.type_filter,
+            size_min,
+            size_max,
+            modified_after,
+            modified_before,
+            content_search: optional_text(&self.content_search),
+            search_paths: Vec::new(),
+            recursive: self.recursive,
+            combine_mode: self.combine_mode,
+            exclude_pattern,
+            tag,
+            custom_field,
+        })
     }
 }
 
@@ -364,6 +429,7 @@ mod tests {
         draft.extensions = ".RS, md, rs".to_string();
         draft.content_search = "needle".to_string();
         draft.tag = " Work ".to_string();
+        draft.custom_field = "status = in review".to_string();
         draft.size_min = "12".to_string();
         draft.size_max = "4096".to_string();
         draft.modified_after = "2026-01-02".to_string();
@@ -380,6 +446,10 @@ mod tests {
         assert_eq!(criteria.extensions, ["rs", "md", "rs"]);
         assert_eq!(criteria.content_search.as_deref(), Some("needle"));
         assert_eq!(criteria.tag.as_deref(), Some("Work"));
+        assert_eq!(
+            criteria.custom_field,
+            Some(("status".into(), "in review".into()))
+        );
         assert_eq!(criteria.size_min, Some(12));
         assert_eq!(criteria.size_max, Some(4096));
         assert!(criteria.modified_before.unwrap() > criteria.modified_after.unwrap());
@@ -454,13 +524,16 @@ mod tests {
 
     #[test]
     fn field_navigation_clamps_at_both_ends() {
-        assert_eq!(SmartFolderField::Name.offset(-1), SmartFolderField::Name);
         assert_eq!(
-            SmartFolderField::Name.offset(1),
+            SmartFolderField::Name.offset(-1, &SmartFolderField::ALL),
+            SmartFolderField::Name
+        );
+        assert_eq!(
+            SmartFolderField::Name.offset(1, &SmartFolderField::ALL),
             SmartFolderField::SearchPaths
         );
         assert_eq!(
-            SmartFolderField::ModifiedBefore.offset(1),
+            SmartFolderField::ModifiedBefore.offset(1, &SmartFolderField::ALL),
             SmartFolderField::ModifiedBefore
         );
     }

@@ -654,6 +654,18 @@ impl DirectoryWindow {
                                 "Cancel stops cancellable copy/move jobs; atomic renames, metadata, archives, and helper work are allowed to reach a safe boundary.",
                             ),
                     )
+                    .when(!self.recovery.jobs.is_empty(), |panel| panel.child(
+                        div().flex().flex_col().gap_1()
+                            .child(div().text_xs().text_color(self.palette.muted)
+                                .child("Save unfinished copies and moves in all windows for review next launch. Partial files restart from the beginning. Other cancellable work stops."))
+                            .child(toolbar_button("defer-transfers", "Save queue and close", self.palette.control)
+                                .debug_selector(|| "defer-transfers".to_owned())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.services.mutations.defer_transfers_and_cancel_all();
+                                    this.status_message = Some("Stopping transfers for next launch".into());
+                                    cx.notify();
+                                })))
+                    ))
                     .child(
                         div()
                             .flex()

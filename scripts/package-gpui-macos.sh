@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Node resolves module paths physically, including /tmp -> /private/tmp.
+# Match that path so the helper scripts recognize their CLI entry points.
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 version=$(node -p "require('$repository/package.json').version")
 target=${EXPLORIE_MACOS_TARGET:-aarch64-apple-darwin}
 : "${EXPLORIE_PLUGIN_CATALOG:?Set the official plugin catalog used to build this application}"
@@ -92,10 +94,14 @@ install -m 755 "$binary" "$app/Contents/MacOS/explorie-gpui"
 install -m 755 "$rclone" "$app/Contents/MacOS/rclone"
 install -m 755 "$sevenzip" "$app/Contents/Resources/7zip/7zz"
 node "$repository/scripts/package-plugins.mjs" --verify-catalog "$EXPLORIE_PLUGIN_CATALOG" --target "$target" --stage-directory "$app/Contents/Resources/plugins"
+for plugin in git obsidian syncthing; do
+  test -s "$app/Contents/Resources/plugins/explorie-plugin-$plugin-$version-$target.zip"
+done
 for notice in 7zip-LICENSE.txt 7zip-COPYING.txt 7zip-NOTICE.txt; do
   install -m 644 "$assets/resources/$notice" "$app/Contents/Resources/licenses/$notice"
 done
 node "$repository/scripts/prepare-7zip.mjs" --stage-source "$app/Contents/Resources/licenses"
+test -s "$app/Contents/Resources/licenses/"7z*-src.tar.xz
 node "$repository/scripts/smoke-7zip.mjs" "$app/Contents/Resources/7zip/7zz"
 install -m 755 "$helper" "$app/Contents/Resources/explorie-mountd"
 install -m 644 "$generated_icon" "$app/Contents/Resources/icon.icns"

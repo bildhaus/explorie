@@ -59,6 +59,8 @@ pub mod archive;
 pub use archive::*;
 mod file_operations;
 pub use file_operations::*;
+mod field_relocation;
+pub use field_relocation::with_relocated_custom_fields;
 mod finder_tags;
 pub use finder_tags::{
     FINDER_TAG_COLOR_COUNT, FinderTag, MAX_LISTED_FINDER_TAGS, read_finder_tags, write_finder_tags,
@@ -324,17 +326,21 @@ fn write_custom_fields_atomic(
     dir_path: &Path,
     fields: &HashMap<String, HashMap<String, serde_json::Value>>,
 ) -> io::Result<()> {
-    let destination = dir_path.join(".explorie.json");
-    let temporary = dir_path.join(format!(".explorie.{}.tmp", Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(fields)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    write_custom_fields_bytes(dir_path, &bytes)
+}
+
+fn write_custom_fields_bytes(dir_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let destination = dir_path.join(".explorie.json");
+    let temporary = dir_path.join(format!(".explorie.{}.tmp", Uuid::new_v4()));
 
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         atomic_replace(&temporary, &destination)?;
@@ -885,7 +891,7 @@ fn is_dot_hidden(file_name: &str) -> bool {
 
 /// The platform's own "hidden" marker: the macOS `UF_HIDDEN` flag (set on
 /// `~/Library`, `/usr`, ...) or the Windows hidden attribute.
-fn has_hidden_flag(metadata: &fs::Metadata) -> bool {
+pub fn has_hidden_flag(metadata: &fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt;

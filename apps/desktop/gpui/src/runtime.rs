@@ -387,7 +387,8 @@ impl WindowRuntime {
         operation.status = match event.state {
             explorie_native_services::FileOperationState::Running => OperationStatus::Running,
             explorie_native_services::FileOperationState::Completed => OperationStatus::Completed,
-            explorie_native_services::FileOperationState::Cancelled => OperationStatus::Cancelled,
+            explorie_native_services::FileOperationState::Deferred
+            | explorie_native_services::FileOperationState::Cancelled => OperationStatus::Cancelled,
             explorie_native_services::FileOperationState::Failed => OperationStatus::Failed,
         };
         if let Some(progress) = &event.progress {

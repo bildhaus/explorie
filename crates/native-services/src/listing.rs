@@ -3,6 +3,31 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Recursive scans must also skip Windows junctions and mount points.
+pub(crate) fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.is_symlink()
+}
+
+pub(crate) fn is_hidden_or_system(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_SYSTEM != 0 {
+            return true;
+        }
+    }
+    explorie_core::has_hidden_flag(metadata)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ListRequest {
     pub path: PathBuf,

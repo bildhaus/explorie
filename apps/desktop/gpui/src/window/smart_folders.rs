@@ -17,28 +17,30 @@ impl DirectoryWindow {
             (folder.name().to_string(), folder.criteria().clone())
         } else {
             let query = self.browser.search_query().trim().to_string();
-            let type_filter = match self.browser.filter() {
-                EntryFilter::All => SearchType::All,
-                EntryFilter::Files => SearchType::Files,
-                EntryFilter::Folders => SearchType::Folders,
-            };
             let name = if query.is_empty() {
                 "New smart folder".to_string()
             } else {
                 format!("Search: {query}")
             };
-            (
-                name,
-                SearchCriteria {
-                    name_pattern: (!query.is_empty()).then_some(query),
-                    type_filter,
-                    search_paths: vec![self.browser.path().to_path_buf()],
-                    recursive: true,
-                    ..SearchCriteria::default()
-                },
-            )
+            let mut criteria = self.search_criteria(self.browser.path(), &query);
+            // New folders outside a search still default to recursive.
+            if query.is_empty() && !self.search.active && self.search.filters.is_none() {
+                criteria.recursive = true;
+            }
+            (name, criteria)
         };
-        let draft = SmartFolderDraft::new(id, name, criteria);
+        self.open_search_editor(SmartFolderDraft::new(id, name, criteria), cx);
+    }
+
+    pub(crate) fn open_search_filters(&mut self, cx: &mut Context<Self>) {
+        let criteria = self.search_criteria(self.browser.path(), "");
+        let mut draft = SmartFolderDraft::new(None, String::new(), criteria);
+        draft.filters_only = true;
+        draft.field = SmartFolderField::Extensions;
+        self.open_search_editor(draft, cx);
+    }
+
+    fn open_search_editor(&mut self, draft: SmartFolderDraft, cx: &mut Context<Self>) {
         self.open_control_surface(ControlSurface::SmartFolders, cx);
         if self.overlay.surface != ControlSurface::SmartFolders {
             return;
@@ -67,6 +69,7 @@ impl DirectoryWindow {
         };
         self.overlay.query = value;
         self.sync_native_text_input(self.overlay.query.clone(), cx);
+        self.text_input.focus_pending = true;
         cx.notify();
     }
 
@@ -83,7 +86,7 @@ impl DirectoryWindow {
         let Some(editor) = &self.smart_folder_editor else {
             return;
         };
-        self.select_smart_folder_field(editor.field.offset(delta), cx);
+        self.select_smart_folder_field(editor.field.offset(delta, editor.fields()), cx);
     }
 
     pub(crate) fn cycle_smart_folder_type(&mut self, cx: &mut Context<Self>) {
@@ -102,6 +105,16 @@ impl DirectoryWindow {
         let Some(editor) = self.smart_folder_editor.clone() else {
             return;
         };
+        if editor.filters_only {
+            match editor.validate_filters() {
+                Ok(criteria) => {
+                    self.close_control_surface_unchecked(cx);
+                    self.apply_search_filters(Some(criteria), cx);
+                }
+                Err(error) => self.show_toast(error, ToastKind::Warning, cx),
+            }
+            return;
+        }
         let (name, criteria) = match editor.validate() {
             Ok(validated) => validated,
             Err(error) => {
@@ -214,8 +227,10 @@ impl DirectoryWindow {
         };
         let active_field = editor.field;
         let palette = self.palette;
-        let rows: Vec<AnyElement> = SmartFolderField::ALL
-            .into_iter()
+        let rows: Vec<AnyElement> = editor
+            .fields()
+            .iter()
+            .copied()
             .map(|field| {
                 let active = field == active_field;
                 let value = editor.value(field);
@@ -290,12 +305,16 @@ impl DirectoryWindow {
             SearchType::Files => "Type: files",
             SearchType::Folders => "Type: folders",
         };
-        let title = if editor.id.is_some() {
+        let title = if editor.filters_only {
+            "Search filters"
+        } else if editor.id.is_some() {
             "Edit smart folder"
         } else {
             "Save search as smart folder"
         };
-        let save_label = if editor.id.is_some() {
+        let save_label = if editor.filters_only {
+            "Apply"
+        } else if editor.id.is_some() {
             "Save changes"
         } else {
             "Save"
@@ -305,7 +324,7 @@ impl DirectoryWindow {
             .id("smart-folder-editor")
             .debug_selector(|| "smart-folder-editor".to_string())
             .role(Role::Dialog)
-            .aria_label("Smart folder")
+            .aria_label(title)
             .flex()
             .flex_col()
             .w_full()
@@ -339,7 +358,7 @@ impl DirectoryWindow {
                                 div()
                                     .text_xs()
                                     .text_color(self.palette.muted)
-                                    .child("Local saved search • all filters are optional except name and root"),
+                                    .child(if editor.filters_only { "Match all filters in the selected scope" } else { "Local saved search • all filters are optional except name and root" }),
                             ),
                     )
                     .child(
@@ -366,6 +385,7 @@ impl DirectoryWindow {
                                 this.cycle_smart_folder_type(cx)
                             })),
                     )
+                    .when(!editor.filters_only, |controls| controls
                     .child(
                         toolbar_button(
                             "smart-folder-regex",
@@ -417,7 +437,7 @@ impl DirectoryWindow {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_smart_folder_combine_mode(cx)
                         })),
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -458,9 +478,10 @@ impl DirectoryWindow {
                             .text_xs()
                             .text_color(self.palette.muted)
                             .child(format!(
-                                "{} • Tab moves fields • {} saves",
+                                "{} • Tab moves fields • {} {}",
                                 active_field.hint(),
                                 display_binding("secondary-enter"),
+                                if editor.filters_only { "applies" } else { "saves" },
                             )),
                     )
                     .child(

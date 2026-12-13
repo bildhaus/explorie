@@ -97,6 +97,12 @@ pub(crate) const EDITABLE_SHORTCUTS: &[ShortcutDefinition] = &[
         "Navigation",
         "secondary-f",
     ),
+    definition(
+        "search-instant",
+        "Instant Search",
+        "Navigation",
+        "secondary-p",
+    ),
     // Cmd+Shift+G is Finder's Go to Folder on macOS.
     platform_definition(
         "search-save-smart-folder",
@@ -207,6 +213,10 @@ pub(crate) const EDITABLE_SHORTCUTS: &[ShortcutDefinition] = &[
     ),
     definition("view-column", "Column view", "View", "secondary-3"),
     definition("window-new", "New window", "Tabs", "secondary-n"),
+    definition("view-split", "Toggle dual panes", "Tabs", "f9"),
+    definition("pane-focus", "Focus other pane", "Tabs", "f6"),
+    definition("pane-copy", "Copy to other pane", "Tabs", "f7"),
+    definition("pane-move", "Move to other pane", "Tabs", "shift-f7"),
     definition("tab-new", "New tab", "Tabs", "secondary-t"),
     definition("tab-close", "Close tab or window", "Tabs", "secondary-w"),
     // Cmd+Tab never reaches macOS apps; Finder and Safari use Ctrl+Tab.
@@ -813,6 +823,7 @@ pub(crate) fn application_key_bindings_for(
         editable("view-column", Box::new(ShowColumnView)),
         KeyBinding::new("left", ColumnLeft, Some("browser")),
         KeyBinding::new("right", ColumnRight, Some("browser")),
+        editable("search-instant", Box::new(OpenInstantSearch)),
         editable("search-focus", Box::new(FocusSearch)),
         editable("search-save-smart-folder", Box::new(SaveSearch)),
         KeyBinding::new("secondary-shift-s", ToggleFolderSizes, Some("browser")),
@@ -820,6 +831,10 @@ pub(crate) fn application_key_bindings_for(
         KeyBinding::new("secondary--", DecreaseUiScale, None),
         KeyBinding::new("secondary-0", ResetUiScale, None),
         editable("window-new", Box::new(NewWindow)),
+        editable("view-split", Box::new(ToggleSplit)),
+        editable("pane-focus", Box::new(FocusPeer)),
+        editable("pane-copy", Box::new(CopyToPeer)),
+        editable("pane-move", Box::new(MoveToPeer)),
         editable("tab-new", Box::new(NewTab)),
         editable("tab-close", Box::new(CloseTab)),
         editable("tab-next", Box::new(NextTab)),

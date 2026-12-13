@@ -176,6 +176,7 @@ impl DirectoryWindow {
             self.show_toast(error, ToastKind::Warning, cx);
             return;
         }
+        self.split = None;
         self.settings.view.view_mode = workspace.view_mode;
         self.settings.view.show_hidden = workspace.show_hidden;
         self.settings.view.filter_mode = workspace.filter_mode;

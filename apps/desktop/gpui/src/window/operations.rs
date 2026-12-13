@@ -84,6 +84,7 @@ impl DirectoryWindow {
             .error
             .as_ref()
             .is_some_and(|error| error.code == ErrorCode::Conflict);
+        let deferred = event.state == explorie_native_services::FileOperationState::Deferred;
         let job_id = event.job_id.clone();
         if !self.operations.apply(event) {
             if progress_only {
@@ -109,7 +110,12 @@ impl DirectoryWindow {
             self.record_error("File operation failed", error);
         }
         let recovery_error = if terminal {
-            self.finish_operation_recovery(&job_id).err()
+            let remaining = if deferred {
+                self.operations.retryable_count(&job_id)
+            } else {
+                0
+            };
+            self.finish_operation_recovery(&job_id, remaining).err()
         } else {
             None
         };
@@ -117,6 +123,12 @@ impl DirectoryWindow {
             .then(|| self.operations.take_undo_record(&job_id))
             .flatten();
         let undo_available = undoable.is_some();
+        let missing_receipt =
+            terminal && !undo_available && self.operations.trashed_count(&job_id) > 0;
+        if missing_receipt {
+            // Never let Undo fall through to an unrelated older operation.
+            self.undo_ledger.clear();
+        }
         if let Some(record) = undoable {
             self.undo_ledger.push(record);
         }
@@ -132,10 +144,19 @@ impl DirectoryWindow {
                 self.clear_moved_cut(&job_id);
             }
             if undo_available {
-                self.status_message = Some("File operation completed • Undo available".to_string());
+                self.status_message = Some(format!(
+                    "File operation completed • {}",
+                    self.undo_ledger.undo_label(SystemTime::now())
+                ));
+            } else if missing_receipt {
+                self.status_message = Some("Moved to Trash • Restore from the system Trash".into());
             } else {
                 self.status_message = Some("File operation completed".to_string());
             }
+        } else if deferred {
+            self.operations.mark_retry_started(&job_id);
+            self.status_message =
+                Some("Unfinished transfers saved for review at next launch".into());
         } else if terminal {
             let retryable = self.operations.retryable_count(&job_id);
             let operation = self
@@ -155,6 +176,8 @@ impl DirectoryWindow {
                 }
                 if undo_available {
                     message.push_str(" • completed items can be undone");
+                } else if missing_receipt {
+                    message.push_str(" • Restore moved items from the system Trash");
                 }
                 message
             });
@@ -974,7 +997,7 @@ impl DirectoryWindow {
             cx.notify();
             return;
         }
-        let description = record.description().to_string();
+        let description = record.description();
         let total_items = undo_action_item_count(&record.action);
         let cancellation = Arc::new(AtomicBool::new(false));
         let services = self.services.clone();
@@ -1012,14 +1035,18 @@ impl DirectoryWindow {
                         view.status_message = Some(format!("Undid {description}"));
                     }
                     Err(error) => {
+                        let completed = progress
+                            .as_ref()
+                            .map_or(0, |progress| progress.completed_items);
+                        if completed > 0 {
+                            record.keep_unrestored_items(completed);
+                            view.refresh(cx);
+                        }
                         view.undo_ledger.finish_undo(record, false);
                         if error.code != ErrorCode::Cancelled {
                             view.record_error("Undo failed", error.to_string());
                         }
                         view.status_message = Some(if error.code == ErrorCode::Cancelled {
-                            let completed = progress
-                                .as_ref()
-                                .map_or(0, |progress| progress.completed_items);
                             format!("Undo cancelled after {completed} of {total_items} item(s)")
                         } else {
                             format!("Undo failed: {error}")
@@ -1055,7 +1082,7 @@ impl DirectoryWindow {
             cx.notify();
             return;
         }
-        let description = record.description().to_string();
+        let description = record.description();
         let services = self.services.clone();
         let recovery_store = self.recovery.store.clone();
         self.status_message = Some(format!("Redoing {description}…"));
@@ -1071,7 +1098,13 @@ impl DirectoryWindow {
                         view.status_message = Some(format!("Redid {description}"));
                     }
                     Err(error) => {
+                        let trash = matches!(record.action, UndoAction::Trash { .. });
                         view.undo_ledger.finish_redo(record, false);
+                        if trash {
+                            // Native Trash can fail after part of a selection moved.
+                            view.undo_ledger.clear();
+                            view.refresh(cx);
+                        }
                         view.record_error("Redo failed", error.to_string());
                         view.status_message = Some(format!("Redo failed: {error}"));
                     }
@@ -1413,6 +1446,48 @@ impl DirectoryWindow {
         };
 
         let mut rows = Vec::new();
+        let speed = self.services.mutations.transfer_limit_mib();
+        let speed_label = if speed == 0 {
+            "Unlimited".to_owned()
+        } else {
+            format!("{speed} MiB/s")
+        };
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(self.palette.muted)
+                        .child("Copy and move speed · all windows"),
+                )
+                .child(
+                    toolbar_button("transfer-limit", &speed_label, self.palette.control)
+                        .debug_selector(|| "transfer-limit".to_string())
+                        .aria_label(format!(
+                            "Change transfer speed limit, currently {speed_label}"
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let service = &this.services.mutations;
+                            let next = match service.transfer_limit_mib() {
+                                0 => 1,
+                                1 => 5,
+                                5 => 10,
+                                10 => 25,
+                                25 => 50,
+                                50 => 100,
+                                _ => 0,
+                            };
+                            service.set_transfer_limit_mib(next);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
         if let Some(clipboard) = self.clipboard.state.as_ref() {
             let verb = match clipboard.kind {
                 ClipboardKind::Copy => "copy",
@@ -1547,6 +1622,11 @@ impl DirectoryWindow {
 
         for (index, operation) in foreign_operations.iter().rev().enumerate() {
             let (status, status_color) = operation_status_label(operation.status, self.palette);
+            let status = if self.services.mutations.transfer_queued(&operation.id) {
+                "Queued"
+            } else {
+                status
+            };
             let destination = operation
                 .destination
                 .as_deref()
@@ -1627,14 +1707,7 @@ impl DirectoryWindow {
             );
         }
 
-        for (index, operation) in self
-            .operations
-            .operations()
-            .iter()
-            .rev()
-            .cloned()
-            .enumerate()
-        {
+        for (index, operation) in self.operations.operations().iter().rev().enumerate() {
             let kind = file_operation_label(operation.request().kind);
             let count = operation.total_items();
             let skipped = operation.skipped_items();
@@ -1656,7 +1729,13 @@ impl DirectoryWindow {
             );
             let (status, status_color) = operation_status_label(operation.status(), self.palette);
             let paused = operation.is_paused();
-            let status = if paused { "Paused" } else { status };
+            let status = if paused {
+                "Paused"
+            } else if self.services.mutations.transfer_queued(operation.id()) {
+                "Queued"
+            } else {
+                status
+            };
             let progress_fraction = operation.progress().map_or_else(
                 || {
                     if operation.status() == OperationStatus::Completed {
