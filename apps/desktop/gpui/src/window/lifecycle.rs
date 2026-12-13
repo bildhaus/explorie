@@ -322,6 +322,8 @@ impl DirectoryWindow {
             media,
             visuals: EntryVisuals::default(),
             panes,
+            split: None,
+            folder_sync: None,
             undo_ledger: UndoLedger::with_timeout(undo_timeout),
             #[cfg(test)]
             last_rendered_items: 0,
@@ -489,6 +491,7 @@ impl DirectoryWindow {
 
     pub fn start_service_events(&mut self, cx: &mut Context<Self>) {
         self.start_plugin_status(cx);
+        self.resume_instant_watches(cx);
         self.start_shared_state_sync(cx);
         let subscription = self.services.subscribe_async();
         self.service_event_task = Some(cx.spawn(async move |this, cx| {
@@ -775,6 +778,7 @@ impl DirectoryWindow {
                 self.clear_plugin_context(cx);
                 self.start_plugin_status(cx);
             }
+            ServiceEvent::InstantIndexChanged => self.refresh_instant_results(cx),
             ServiceEvent::HelperStatus(_) | ServiceEvent::Watcher(_) => {}
         }
     }

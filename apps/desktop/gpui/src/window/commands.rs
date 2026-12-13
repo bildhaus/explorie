@@ -51,11 +51,30 @@ impl DirectoryWindow {
             show_sidebar: !self.layout.sidebar_collapsed,
             favorite: self.browser.is_favorite(self.browser.path()),
             multiple_tabs: self.browser.tabs().len() > 1,
+            undo_label: self
+                .text_input
+                .target
+                .is_none()
+                .then(|| self.undo_ledger.undo_label(SystemTime::now())),
+            redo_label: self
+                .text_input
+                .target
+                .is_none()
+                .then(|| self.undo_ledger.redo_label()),
         }
     }
 
     pub(crate) fn commands(&self) -> Vec<CommandSpec> {
-        all_commands_with_shortcuts(self.command_context(), &self.settings.shortcut_bindings)
+        let mut commands =
+            all_commands_with_shortcuts(self.command_context(), &self.settings.shortcut_bindings);
+        for command in &mut commands {
+            match command.id {
+                CommandId::Undo => command.name = self.undo_ledger.undo_label(SystemTime::now()),
+                CommandId::Redo => command.name = self.undo_ledger.redo_label(),
+                _ => {}
+            }
+        }
+        commands
     }
 
     pub(crate) fn visible_commands(&self) -> Vec<CommandSpec> {
@@ -167,6 +186,10 @@ impl DirectoryWindow {
     ) {
         self.begin_overlay_focus();
         self.overlay.surface = surface;
+        self.search.instant = Default::default();
+        if surface == ControlSurface::InstantSearch {
+            self.update_instant_query(String::new(), cx);
+        }
         self.overlay.toolbar_menu = ToolbarMenu::Closed;
         self.overlay.query.clear();
         self.overlay.selected = 0;
@@ -181,6 +204,9 @@ impl DirectoryWindow {
             self.remote.editor = None;
             self.remote.delete_confirmation = None;
             self.remote.blocked_disconnect = None;
+        }
+        if surface != ControlSurface::FolderSync {
+            self.folder_sync = None;
         }
         if surface != ControlSurface::BatchRename {
             self.batch_rename = None;
@@ -220,6 +246,7 @@ impl DirectoryWindow {
     pub(crate) fn close_control_surface_unchecked(&mut self, cx: &mut Context<Self>) {
         if self.overlay.surface != ControlSurface::Closed {
             self.overlay.surface = ControlSurface::Closed;
+            self.search.instant = Default::default();
             self.overlay.query.clear();
             self.overlay.selected = 0;
             self.workspace_ui.editing = None;
@@ -229,6 +256,7 @@ impl DirectoryWindow {
             self.remote.delete_confirmation = None;
             self.remote.blocked_disconnect = None;
             self.batch_rename = None;
+            self.folder_sync = None;
             self.deactivate_native_text_input();
             self.finish_overlay_focus_if_inactive();
             cx.notify();
@@ -330,6 +358,10 @@ impl DirectoryWindow {
             CommandId::ToggleStatus => self.toggle_status_bar(cx),
             CommandId::NewWindow => self.open_new_window(false, cx),
             CommandId::MoveTabToNewWindow => self.open_new_window(true, cx),
+            CommandId::ToggleSplit => self.toggle_split(cx),
+            CommandId::FocusPeer => self.focus_peer(cx),
+            CommandId::CopyToPeer => self.transfer_to_peer(FileOperationKind::Copy, cx),
+            CommandId::MoveToPeer => self.transfer_to_peer(FileOperationKind::Move, cx),
             CommandId::NewTab => self.new_tab(cx),
             CommandId::CloseTab => self.close_active_tab(cx),
             CommandId::NewFolder => self.prompt_new_folder(cx),
@@ -365,6 +397,9 @@ impl DirectoryWindow {
             CommandId::OpenSelected => self.open_selected(cx),
             CommandId::Compress => self.prompt_create_archive(cx),
             CommandId::DeletePermanently => self.prompt_permanent_delete_selected(cx),
+            CommandId::InstantSearch => {
+                self.open_control_surface(ControlSurface::InstantSearch, cx)
+            }
             CommandId::Find => {
                 self.search.active = true;
                 cx.notify();
@@ -421,6 +456,7 @@ impl DirectoryWindow {
     pub(crate) fn move_control_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let count = match self.overlay.surface {
             ControlSurface::CommandPalette => self.visible_commands().len(),
+            ControlSurface::InstantSearch => self.instant_count(),
             _ => 0,
         };
         if count == 0 {
@@ -532,6 +568,9 @@ impl DirectoryWindow {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay.surface == ControlSurface::FolderSync {
+            return self.handle_sync_key(event, cx);
+        }
         match event.keystroke.key.as_str() {
             "escape" => {
                 if !self.dismiss_control_surface_layer(cx) {
@@ -548,10 +587,22 @@ impl DirectoryWindow {
                 self.overlay.selected = 0;
                 cx.notify();
             }
-            "down" if self.overlay.surface == ControlSurface::CommandPalette => {
+            "enter" if self.overlay.surface == ControlSurface::InstantSearch => {
+                self.accept_instant(self.overlay.selected, event.keystroke.modifiers.shift, cx);
+            }
+            "down"
+                if matches!(
+                    self.overlay.surface,
+                    ControlSurface::CommandPalette | ControlSurface::InstantSearch
+                ) =>
+            {
                 self.move_control_selection(1, cx);
             }
-            "up" if self.overlay.surface == ControlSurface::CommandPalette => {
+            "up" if matches!(
+                self.overlay.surface,
+                ControlSurface::CommandPalette | ControlSurface::InstantSearch
+            ) =>
+            {
                 self.move_control_selection(-1, cx);
             }
             "enter" if self.overlay.surface == ControlSurface::CommandPalette => {
@@ -653,6 +704,7 @@ impl DirectoryWindow {
             .max(12.0);
         let panel = match surface {
             ControlSurface::Closed => return div().into_any_element(),
+            ControlSurface::InstantSearch => self.render_instant(cx),
             ControlSurface::CommandPalette => {
                 let commands = self.visible_commands();
                 let control_input = self.native_text_input_element(TextInputTarget::ControlQuery);
@@ -1118,6 +1170,7 @@ impl DirectoryWindow {
             ControlSurface::Workspaces => self.render_workspace_manager(cx),
             ControlSurface::RemoteDrives => self.render_remote_drive_manager(cx),
             ControlSurface::BatchRename => self.render_batch_rename(cx),
+            ControlSurface::FolderSync => self.render_folder_sync(cx),
         };
 
         div()

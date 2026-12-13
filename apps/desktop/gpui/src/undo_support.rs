@@ -45,7 +45,8 @@ pub(crate) async fn await_file_operation(
                     )
                 });
             }
-            explorie_native_services::FileOperationState::Cancelled => {
+            explorie_native_services::FileOperationState::Deferred
+            | explorie_native_services::FileOperationState::Cancelled => {
                 finish_awaited_recovery(&recovery_store, &recovery_ids);
                 return Err(event.error.unwrap_or_else(|| {
                     ServiceError::new(ErrorCode::Cancelled, "File operation cancelled")
@@ -78,6 +79,7 @@ pub(crate) async fn undo_action(
 
 pub(crate) fn undo_action_item_count(action: &UndoAction) -> usize {
     match action {
+        UndoAction::Trash { items } => items.len(),
         UndoAction::Copy { targets, .. } => targets.len(),
         UndoAction::Move { pairs, .. } | UndoAction::BatchRename { pairs } => pairs.len(),
         UndoAction::Create { .. } | UndoAction::Rename { .. } => 1,
@@ -141,7 +143,8 @@ pub(crate) async fn await_undo_file_operation(
                     )
                 });
             }
-            explorie_native_services::FileOperationState::Cancelled => {
+            explorie_native_services::FileOperationState::Deferred
+            | explorie_native_services::FileOperationState::Cancelled => {
                 finish_awaited_recovery(&recovery_store, &recovery_ids);
                 return Err(event.error.unwrap_or_else(undo_cancelled_error));
             }
@@ -163,6 +166,16 @@ pub(crate) async fn undo_action_with_progress(
     mut on_update: impl FnMut(UndoProgressUpdate),
 ) -> ServiceResult<UndoAction> {
     match action {
+        UndoAction::Trash { items } => {
+            for item in &items {
+                if cancellation.load(Ordering::Acquire) {
+                    return Err(undo_cancelled_error());
+                }
+                services.mutations.restore_trashed(item.clone()).await?;
+                on_update(UndoProgressUpdate::ItemCompleted);
+            }
+            Ok(UndoAction::Trash { items })
+        }
         UndoAction::Copy {
             request,
             targets,
@@ -356,7 +369,10 @@ async fn restore_original_name(
     match services
         .context
         .spawn_blocking(move || {
-            explorie_core::rename_noreplace(&from, &to).map_err(ServiceError::from)
+            explorie_core::with_relocated_custom_fields([(from.as_path(), to.as_path())], || {
+                explorie_core::rename_noreplace(&from, &to)
+            })
+            .map_err(ServiceError::from)
         })
         .await
     {
@@ -371,6 +387,27 @@ pub(crate) async fn redo_action(
     recovery_store: Option<OperationRecoveryStore>,
 ) -> ServiceResult<UndoAction> {
     match action {
+        UndoAction::Trash { items } => {
+            let request = FileOperationRequest {
+                kind: FileOperationKind::Trash,
+                sources: items
+                    .iter()
+                    .map(|item| item.original().to_owned())
+                    .collect(),
+                destination: None,
+                conflict_policy: ConflictPolicy::Error,
+            };
+            let result = await_file_operation(services, request, recovery_store).await?;
+            if result.trashed.len() != items.len() {
+                return Err(ServiceError::new(
+                    ErrorCode::Io,
+                    "Items moved to Trash. Restore them from the system Trash.",
+                ));
+            }
+            Ok(UndoAction::Trash {
+                items: result.trashed,
+            })
+        }
         UndoAction::Copy { request, .. } => {
             let result =
                 await_file_operation(services, request.clone(), recovery_store.clone()).await?;

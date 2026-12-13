@@ -289,6 +289,44 @@ Only the first `bildhaus/explorie` release at `0.0.1` may record an updater exem
 
 ---
 
+## Working with two folders
+
+Click **Split** or press F9 to show the active tab beside the next tab. If only one tab is open, explorie opens a second one at the same location. Click a pane or press F6 to focus it. Each side keeps its own folder history and selection. Leaving split view keeps both tabs open.
+
+- **Copy** (F7) and **Move** (Shift+F7) send the selection to the other folder using the normal conflict policy. The arrow points to the destination.
+- **Compare** marks names present on just one side, different item types or link targets, and files with different modification times or sizes. It checks the current level only. It does not read contents, so matching metadata cannot prove identical contents. Comparison pauses during indexed searches.
+- **Link navigation** follows the same relative path under both starting folders. Leaving those roots or failing to load the other folder breaks the link. It never creates a missing folder or transfers files.
+
+### Transfer queue
+
+Copy and move jobs run in the background in submission order across windows. Minimize **Operations** to keep browsing. Pausing the active job holds the queue. Cancel a waiting job to remove it immediately. **Retry** resubmits only unfinished items.
+
+Click the speed control in **Operations** to cycle through 1, 5, 10, 25, 50 and 100 MiB/s and **Unlimited**. The limit applies to bytes copied by copy and move jobs in this session. Renames, folder sync and archive operations run independently of the limit.
+
+When quitting during a transfer, **Save queue and close** keeps unfinished copy and move requests in the local recovery journal. The next launch checks source and destination paths before offering **Retry safe**. Partial files restart from the beginning. Review conflicts manually. **Cancel transfers and close** discards pending requests.
+
+### One-way folder sync
+
+Open two separate, non-nested folders. Focus the source and click **Sync** toward the other pane. The dry run compares file contents recursively using SHA-256. Nothing starts selected. Click rows or use ↑, ↓ and Space. **Select new** selects only files missing from the destination. Choose **Review**, check the paths and replacements, then **Apply changes**.
+
+Sync skips hidden entries, links and cloud-only items. It leaves destination-only files alone and omits empty directories. It rechecks each selected file before copying and stops on a mismatch. Stopping keeps completed copies. Applying clears this window’s Undo and Redo history. Replaced files go to Trash or the Recycle Bin. If that fails, the error shows where the previous version was kept.
+
+Choose **Save profile** in a preview to remember the two paths and their direction locally. Open **Sync profiles…** in split view to remove a pair or preview it again. Every preview scans both folders and starts with an empty selection.
+
+## Instant Search
+
+Press Cmd+P on macOS or Ctrl+P on Windows and choose **Index current folder**. Repeat in other folders or on other drives. Type part of a name to search across those local snapshots. Use ↑ and ↓ to select, Enter to enter a folder or reveal a file, and Shift+Enter to reveal a folder in its parent.
+
+The index stores paths locally and keeps up to 12 recent searches. It holds up to 16 roots, 250,000 paths and 32 MiB of index data. Clear the query to see each folder’s status. **Live** folders track changes after Instant Search opens. Use **Refresh** for changes made while the app was closed, **Manual** folders or a **Refresh needed** warning after a large change. Partial results may omit matches. **Remove** stops tracking a folder. You can also **Clear history** or **Clear index and history**.
+
+## Search filters
+
+Press Ctrl+F or Cmd+F, choose **Filters…**, and combine file or folder type, extensions, size in bytes, modification dates in UTC, a tag, and a custom field such as `status=review`. A filename is optional. Tags use Finder tags on macOS and the `tags` field in `.explorie.json` on Windows. Custom field names are exact and values match case-insensitively, including individual array elements. Choose **Include subfolders** to expand the scope. The bookmark button saves the filters and scope as a Smart Folder.
+
+## Undo and Trash
+
+The Undo tooltip and command palette name the operation that will be reversed. Trash undo is available in the same window during the configured undo period when explorie can identify every moved item in the system Trash or Recycle Bin. Restore refuses to overwrite an existing path. If identification fails, use the system Trash or Recycle Bin to restore the items. Explorie clears that window’s undo and redo history in this case so Undo cannot affect an earlier operation.
+
 ## Keyboard Shortcuts
 
 Each platform gets its native file manager's conventions: Explorer-style keys on Windows and Finder-style keys on macOS. Every editable shortcut can be rebound in **Settings → Shortcuts**; press `?` in the browser for the live list, including fixed keys.
@@ -303,7 +341,11 @@ Each platform gets its native file manager's conventions: Explorer-style keys on
 | Back / Forward                        | `Alt+Left` / `Alt+Right`       | `Cmd+[` / `Cmd+]`             |
 | Enclosing folder                      | `Alt+Up` or `Backspace`        | `Cmd+Up`                      |
 | Go to folder                          | `Ctrl+G`                       | `Cmd+Shift+G`                 |
-| Search filenames                      | `Ctrl+F`                       | `Cmd+F`                       |
+| Toggle dual panes                     | `F9`                           | `F9`                           |
+| Focus other pane                      | `F6`                           | `F6`                           |
+| Copy / Move to other pane             | `F7` / `Shift+F7`              | `F7` / `Shift+F7`              |
+| Search files and filter results       | `Ctrl+F`                       | `Cmd+F`                       |
+| Instant Search                        | `Ctrl+P`                       | `Cmd+P`                       |
 | New folder                            | `Ctrl+Shift+N`                 | `Cmd+Shift+N`                 |
 | Copy / Cut / Paste                    | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | `Cmd+C` / `Cmd+X` / `Cmd+V`   |
 | Duplicate                             | `Ctrl+Shift+D`                 | `Cmd+D`                       |
@@ -341,7 +383,7 @@ explorie reads optional `.explorie.json` files from folders to attach custom fie
 }
 ```
 
-The metadata stays next to your files and is not synced by explorie itself.
+The metadata stays next to your files and is not synced by explorie itself. Renames, batch renames, moves and their undo operations carry custom fields to the resulting filenames. Malformed metadata or conflicting fields at the destination stop the change to preserve both records.
 
 ---
 

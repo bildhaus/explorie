@@ -3543,6 +3543,76 @@ fn retry_control_copies_only_the_unresolved_batch_suffix(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn saving_the_transfer_queue_preserves_only_unfinished_sources(cx: &mut TestAppContext) {
+    use explorie_native_services::FileOperationState;
+    let root = fixture_dir();
+    let destination = root.join("destination");
+    fs::create_dir(&destination).unwrap();
+    let small = root.join("first");
+    let large = root.join("second");
+    fs::write(&small, "done").unwrap();
+    fs::write(&large, vec![7u8; 8 * 1024 * 1024]).unwrap();
+    let resources = ResourcePaths::test(&root);
+    let services = NativeServices::new(resources.clone());
+    let events = services.subscribe();
+    services.mutations.set_transfer_limit_mib(1);
+    let (view, window) = cx.add_window_view(|_, cx| {
+        DirectoryWindow::restore(root.clone(), true, services.clone(), cx)
+    });
+    window.simulate_resize(gpui::size(px(960.), px(720.)));
+    view.update(window, |v, cx| {
+        v.start_file_operation(
+            FileOperationRequest {
+                kind: FileOperationKind::Copy,
+                sources: vec![small, large.clone()],
+                destination: Some(destination.clone()),
+                conflict_policy: ConflictPolicy::Error,
+            },
+            cx,
+        )
+    });
+    loop {
+        let ServiceEvent::FileOperation(event) = events.recv_timeout(POLL_TIMEOUT).unwrap() else {
+            continue;
+        };
+        assert_eq!(event.state, FileOperationState::Running);
+        if event
+            .progress
+            .is_some_and(|p| p.processed_bytes >= 1024 * 1024)
+        {
+            break;
+        }
+    }
+    assert_eq!(fs::read(destination.join("first")).unwrap(), b"done");
+    window.run_until_parked();
+    let limit = window.debug_bounds("transfer-limit").unwrap();
+    window.simulate_click(limit.center(), gpui::Modifiers::default());
+    assert_eq!(services.mutations.transfer_limit_mib(), 5);
+    view.update(window, |v, cx| v.request_app_exit(cx));
+    window.run_until_parked();
+    let save = window.debug_bounds("defer-transfers").unwrap();
+    window.simulate_click(save.center(), gpui::Modifiers::default());
+    loop {
+        let ServiceEvent::FileOperation(event) = events.recv_timeout(POLL_TIMEOUT).unwrap() else {
+            continue;
+        };
+        if event.state == FileOperationState::Running {
+            continue;
+        }
+        assert_eq!(event.state, FileOperationState::Deferred);
+        view.update(window, |v, cx| v.apply_file_operation_event(event, cx));
+        break;
+    }
+    assert!(!destination.join("second").exists());
+    let (_, interrupted, warning) =
+        OperationRecoveryStore::open_as_other_run(&resources.config_dir);
+    assert!(warning.is_none());
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0].request().sources, vec![large]);
+    remove_fixture(&root);
+}
+
+#[gpui::test]
 fn cancelled_copy_removes_stage_and_retry_completes_once(cx: &mut TestAppContext) {
     const FILE_SIZE: u64 = 32 * 1024 * 1024;
     let directory = fixture_dir();
@@ -8050,6 +8120,7 @@ fn operation_history_is_a_bounded_floating_panel_with_minimize_and_close(cx: &mu
                 processed_bytes: 10,
                 targets: vec![directory.join("destination/alpha.txt")],
                 target_snapshots: Vec::new(),
+                trashed: Vec::new(),
             }),
             retryable_sources: Vec::new(),
             error: None,
@@ -9335,6 +9406,7 @@ fn file_operation_progress_redraws_are_throttled_but_completion_is_immediate(
         processed_bytes: 100,
         targets: Vec::new(),
         target_snapshots: Vec::new(),
+        trashed: Vec::new(),
     });
     view.update(cx, |view, cx| {
         view.apply_file_operation_event(completed, cx)
@@ -9492,6 +9564,11 @@ fn keep_both_move_undo_restores_the_original_name_and_redo_repeats_it() {
     let existing = destination.join("report.txt");
     let kept = destination.join(kept_name("report.txt"));
     fs::write(&source, "moved").unwrap();
+    fs::write(
+        source_dir.join(".explorie.json"),
+        r#"{"report.txt":{"status":"review"}}"#,
+    )
+    .unwrap();
     fs::write(&existing, "already there").unwrap();
     let services = NativeServices::new(explorie_native_services::ResourcePaths::test(&directory));
     let request = FileOperationRequest {
@@ -9510,6 +9587,10 @@ fn keep_both_move_undo_restores_the_original_name_and_redo_repeats_it() {
         undo_action(record.action, services.clone()).await.unwrap()
     });
     assert_eq!(fs::read_to_string(&source).unwrap(), "moved");
+    assert_eq!(
+        explorie_core::entry_for_path(&source).unwrap().custom["status"],
+        "review"
+    );
     assert!(!source_dir.join(kept_name("report.txt")).exists());
     assert!(!kept.exists());
     assert_eq!(fs::read_to_string(&existing).unwrap(), "already there");
@@ -9522,6 +9603,10 @@ fn keep_both_move_undo_restores_the_original_name_and_redo_repeats_it() {
     pollster::block_on(redo_action(undone, services, None)).unwrap();
     assert!(!source.exists());
     assert_eq!(fs::read_to_string(&kept).unwrap(), "moved");
+    assert_eq!(
+        explorie_core::entry_for_path(&kept).unwrap().custom["status"],
+        "review"
+    );
     remove_fixture(&directory);
 }
 
@@ -10407,6 +10492,7 @@ fn smart_folder_editor_creates_validates_edits_and_persists_full_criteria(cx: &m
     view.update(window, |view, cx| {
         view.browser.set_search_query("report".to_string());
         view.browser.set_filter(EntryFilter::All);
+        view.search.scope = SearchScope::Subfolders;
         view.open_smart_folder_editor(None, cx);
     });
     window.simulate_resize(gpui::size(px(800.0), px(600.0)));
@@ -12401,6 +12487,64 @@ fn fixture_entry(name: &str) -> FileEntry {
         is_cloud_placeholder: false,
         tags: Vec::new(),
     }
+}
+
+#[gpui::test]
+fn undo_after_untracked_trash_cannot_reverse_an_unrelated_rename(cx: &mut TestAppContext) {
+    let directory = fixture_dir();
+    let services = NativeServices::new(ResourcePaths::test(&directory));
+    let (view, cx) =
+        cx.add_window_view(|_, cx| DirectoryWindow::new(directory.clone(), services, cx));
+    view.update(cx, |view, cx| {
+        view.undo_ledger.push(UndoRecord::renamed(
+            directory.join("old.txt"),
+            directory.join("alpha.txt"),
+        ));
+        let label = "Undo Rename “old.txt” to “alpha.txt”";
+        assert_eq!(view.menu_state().undo_label.as_deref(), Some(label));
+        assert!(
+            view.commands()
+                .iter()
+                .any(|item| item.id == CommandId::Undo && item.name == label)
+        );
+
+        view.operations.track(
+            "trash".into(),
+            FileOperationRequest {
+                kind: FileOperationKind::Trash,
+                sources: vec![directory.join("missing.txt")],
+                destination: None,
+                conflict_policy: ConflictPolicy::Error,
+            },
+        );
+        view.apply_file_operation_event(
+            FileOperationEvent {
+                job_id: "trash".into(),
+                state: explorie_native_services::FileOperationState::Completed,
+                progress: None,
+                result: Some(FileOperationResult {
+                    processed_entries: 1,
+                    processed_bytes: 0,
+                    targets: Vec::new(),
+                    target_snapshots: Vec::new(),
+                    trashed: Vec::new(),
+                }),
+                retryable_sources: Vec::new(),
+                error: None,
+            },
+            cx,
+        );
+        assert!(!view.undo_ledger.can_undo(SystemTime::now()));
+        assert!(
+            view.status_message
+                .as_deref()
+                .unwrap()
+                .contains("system Trash")
+        );
+        view.undo(cx);
+        assert!(!view.undo_ledger.is_processing());
+    });
+    remove_fixture(&directory);
 }
 
 #[gpui::test]

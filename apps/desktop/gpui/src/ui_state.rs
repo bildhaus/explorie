@@ -35,11 +35,13 @@ pub(crate) enum WatchStatus {
 pub(crate) enum ControlSurface {
     Closed,
     CommandPalette,
+    InstantSearch,
     Shortcuts,
     Diagnostics,
     SmartFolders,
     Workspaces,
     RemoteDrives,
+    FolderSync,
     BatchRename,
 }
 

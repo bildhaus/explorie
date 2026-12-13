@@ -222,7 +222,8 @@ impl Render for DirectoryWindow {
         let inspector_preview_open = self.settings.view.show_preview_panel
             && !self.quick_look.open
             && self.browser.view_mode() != ViewMode::Column;
-        let preview_as_side_panel = inspector_preview_open && logical_main_width >= 708.0;
+        let preview_as_side_panel = inspector_preview_open
+            && logical_main_width >= if self.split.is_some() { 1180.0 } else { 708.0 };
         self.layout.listing_viewport_width = (main_area_width
             - 16.0 * self.palette.scale
             - if preview_as_side_panel {
@@ -231,6 +232,10 @@ impl Render for DirectoryWindow {
                 0.0
             })
         .max(1.0);
+        if self.split.is_some() {
+            self.layout.listing_viewport_width =
+                ((self.layout.listing_viewport_width - 8.0) / 2.0).max(1.0);
+        }
         let side_preview = preview_as_side_panel.then(|| {
             if preview_open {
                 self.render_preview_panel(true, false, false, cx)
@@ -266,6 +271,13 @@ impl Render for DirectoryWindow {
         });
         let listing_style = div().flex_1().min_h_0().min_w_0().style().clone();
         let listing = self.panes.element(PaneKind::Listing, listing_style);
+        let split_bar = self.split.as_ref().map(|_| self.render_split_bar(cx));
+        let peer_left = self.split.as_ref().is_some_and(|split| split.peer_left);
+        let mut peer = self.render_peer(cx);
+        let active_heading = self
+            .split
+            .as_ref()
+            .map(|_| self.pane_heading(self.browser.path(), true, cx));
         let sidebar_style = if self.layout.sidebar_collapsed {
             div().w_0().style().clone()
         } else {
@@ -467,7 +479,9 @@ impl Render for DirectoryWindow {
             .id("explorie-window")
             .role(Role::Application)
             .aria_label("Explorie file manager")
-            .key_context(if self.settings_ui.confirmation.is_some() {
+            .key_context(if self.overlay.surface == ControlSurface::FolderSync {
+                "folder-sync"
+            } else if self.settings_ui.confirmation.is_some() {
                 "settings-confirmation"
             } else if self.quick_look.open {
                 "quick-look"
@@ -576,6 +590,9 @@ impl Render for DirectoryWindow {
             .on_action(cx.listener(|this, _: &ColumnRight, _, cx| {
                 this.column_right(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenInstantSearch, _, cx| {
+                this.open_control_surface(ControlSurface::InstantSearch, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search.active = true;
                 window.focus(&this.focus_handle, cx);
@@ -589,6 +606,14 @@ impl Render for DirectoryWindow {
             }))
             .on_action(cx.listener(|this, _: &MoveTabToNewWindow, _, cx| {
                 this.open_new_window(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
+            .on_action(cx.listener(|this, _: &FocusPeer, _, cx| this.focus_peer(cx)))
+            .on_action(cx.listener(|this, _: &CopyToPeer, _, cx| {
+                this.transfer_to_peer(FileOperationKind::Copy, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveToPeer, _, cx| {
+                this.transfer_to_peer(FileOperationKind::Move, cx)
             }))
             .on_action(cx.listener(|this, _: &NewTab, _, cx| this.new_tab(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
@@ -891,6 +916,7 @@ impl Render for DirectoryWindow {
                             .child(plugin_invitation)
                             .child(recovery_notice)
                             .child(search_scope_bar)
+                            .children(split_bar)
                             .child(
                                 div()
                                     .id("main-content")
@@ -904,6 +930,7 @@ impl Render for DirectoryWindow {
                                     .w_full()
                                     .gap_2()
                                     .overflow_hidden()
+                                    .when(peer_left, |body| body.children(peer.take()))
                                     .child(
                                         div()
                                             .id("file-surface")
@@ -915,9 +942,11 @@ impl Render for DirectoryWindow {
                                             .flex_1()
                                             .w(px(0.0))
                                             .min_w_0()
+                                            .children(active_heading)
                                             .child(header)
                                             .child(listing),
                                     )
+                                    .children(peer)
                                     .when_some(side_preview, |body, preview| body.child(preview)),
                             )
                             .child(main_footer),

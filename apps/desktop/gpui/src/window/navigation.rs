@@ -425,6 +425,7 @@ impl DirectoryWindow {
             self.sync_active_tab_view_state();
         }
         if self.browser.close(id) {
+            self.reconcile_split(cx);
             if was_active {
                 self.search.active = false;
                 self.path_did_change(cx);

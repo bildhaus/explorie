@@ -184,9 +184,14 @@ gpui::actions!(
         ColumnLeft,
         ColumnRight,
         FocusSearch,
+        OpenInstantSearch,
         ToggleFolderSizes,
         NewWindow,
         MoveTabToNewWindow,
+        ToggleSplit,
+        FocusPeer,
+        CopyToPeer,
+        MoveToPeer,
         NewTab,
         CloseTab,
         NextTab,
@@ -1080,6 +1085,8 @@ pub struct DirectoryWindow {
     visuals: EntryVisuals,
     /// The listing and sidebar, rendered as cached child views.
     panes: WindowPanes,
+    split: Option<window::split::SplitView>,
+    folder_sync: Option<window::folder_sync::FolderSyncUi>,
     undo_ledger: UndoLedger,
     #[cfg(test)]
     last_rendered_items: usize,

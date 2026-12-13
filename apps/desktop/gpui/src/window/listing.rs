@@ -113,6 +113,7 @@ impl DirectoryWindow {
                         .scroll_to_item_strict(index, ScrollStrategy::Top);
                 }
                 self.listing.reset_scroll_on_result = false;
+                self.reveal_instant_result(cx);
                 self.finish_pending_preview_refresh(cx);
             }
             DirectoryEvent::Failed {
@@ -346,6 +347,7 @@ impl DirectoryWindow {
                             self.reveal_selected(index);
                         }
                     }
+                    self.reveal_instant_result(cx);
                     self.finish_pending_preview_refresh(cx);
                     self.start_plugin_scan(true, cx);
                 }
@@ -388,6 +390,7 @@ impl DirectoryWindow {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_peer(cx);
         if let Some(criteria) = self.listing_search_criteria() {
             self.start_smart_search(criteria, cx);
         } else if self.browser.view_mode() == ViewMode::Column {
@@ -455,15 +458,22 @@ impl DirectoryWindow {
 
     pub(crate) fn cycle_filter(&mut self, cx: &mut Context<Self>) {
         self.browser.cycle_filter();
-        self.settings.view.filter_mode = self.browser.filter();
-        self.apply_global_browser_preferences();
-        self.persist_settings();
-        cx.notify();
+        self.filter_did_change(cx);
     }
 
     pub(crate) fn set_filter(&mut self, filter: EntryFilter, cx: &mut Context<Self>) {
         self.browser.set_filter(filter);
-        self.settings.view.filter_mode = filter;
+        self.filter_did_change(cx);
+    }
+
+    fn filter_did_change(&mut self, cx: &mut Context<Self>) {
+        if self.search.filters.is_some() {
+            let mut criteria = self.search_criteria(self.browser.path(), "");
+            criteria.search_paths.clear();
+            self.apply_search_filters(Some(criteria), cx);
+            return;
+        }
+        self.settings.view.filter_mode = self.browser.filter();
         self.apply_global_browser_preferences();
         self.persist_settings();
         cx.notify();

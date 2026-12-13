@@ -52,8 +52,11 @@ pub struct WatchSubscription {
     id: u64,
 }
 
+type WatchCallback = Box<dyn Fn(&WatcherEvent) + Send + Sync>;
+
 #[derive(Default)]
 struct WatchEventQueue {
+    callback: Option<WatchCallback>,
     /// The subscription's watched paths, reported when merged events overflow.
     roots: Vec<PathBuf>,
     events: Mutex<VecDeque<WatcherEvent>>,
@@ -170,19 +173,30 @@ impl WatcherService {
     /// Equal paths share one OS watcher while each subscription gets its own
     /// coalescing worker.
     pub fn watch(&self, paths: Vec<PathBuf>) -> ServiceResult<WatchSubscription> {
-        self.watch_with_mode(paths, RecursiveMode::NonRecursive)
+        self.watch_with_mode(paths, RecursiveMode::NonRecursive, None)
     }
 
     /// Register recursive native watchers for search roots. Recursive and
     /// non-recursive registrations never share an OS watcher accidentally.
     pub fn watch_recursive(&self, paths: Vec<PathBuf>) -> ServiceResult<WatchSubscription> {
-        self.watch_with_mode(paths, RecursiveMode::Recursive)
+        self.watch_with_mode(paths, RecursiveMode::Recursive, None)
+    }
+
+    /// Process-wide consumers can use the coalescing worker directly, without
+    /// routing private filesystem paths through the UI or a second event queue.
+    pub(crate) fn watch_index(
+        &self,
+        path: PathBuf,
+        callback: WatchCallback,
+    ) -> ServiceResult<WatchSubscription> {
+        self.watch_with_mode(vec![path], RecursiveMode::Recursive, Some(callback))
     }
 
     fn watch_with_mode(
         &self,
         paths: Vec<PathBuf>,
         recursive_mode: RecursiveMode,
+        callback: Option<WatchCallback>,
     ) -> ServiceResult<WatchSubscription> {
         let paths = normalize_paths(paths);
         if paths.is_empty() {
@@ -202,6 +216,7 @@ impl WatcherService {
             .collect();
         let cancelled = Arc::new(AtomicBool::new(false));
         let event_queue = Arc::new(WatchEventQueue {
+            callback,
             roots: paths.clone(),
             ..WatchEventQueue::default()
         });
@@ -457,6 +472,14 @@ fn coalescing_worker(
     subscription_events: Arc<WatchEventQueue>,
     cancelled: Arc<AtomicBool>,
 ) {
+    let publish = |event: WatcherEvent| {
+        if let Some(callback) = &subscription_events.callback {
+            callback(&event);
+        } else {
+            subscription_events.publish(event.clone());
+            events.publish(ServiceEvent::Watcher(event));
+        }
+    };
     while let Ok(first) = receiver.recv() {
         if cancelled.load(Ordering::Acquire) {
             return;
@@ -469,8 +492,7 @@ fn coalescing_worker(
                 paths: watched_paths,
                 error: Some(error),
             };
-            subscription_events.publish(event.clone());
-            events.publish(ServiceEvent::Watcher(event));
+            publish(event);
             return;
         }
         bound_changed_paths(&mut changed, &watched_paths);
@@ -490,8 +512,7 @@ fn coalescing_worker(
                     paths: Vec::new(),
                     error: Some(error),
                 };
-                subscription_events.publish(event.clone());
-                events.publish(ServiceEvent::Watcher(event));
+                publish(event);
                 return;
             }
             bound_changed_paths(&mut changed, &watched_paths);
@@ -507,8 +528,7 @@ fn coalescing_worker(
                 paths,
                 error: None,
             };
-            subscription_events.publish(event.clone());
-            events.publish(ServiceEvent::Watcher(event));
+            publish(event);
         }
     }
     subscription_events.close();

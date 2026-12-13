@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -114,6 +115,26 @@ test('rejects incompatible manifests, unsafe paths and unsupported platforms', (
   assert.equal(nativeTarget('win32', 'x64'), TARGETS[0]);
   assert.equal(nativeTarget('darwin', 'arm64'), TARGETS[1]);
   assert.throws(() => nativeTarget('linux', 'x64'), /No official/);
+});
+
+test('macOS packaging validates the catalog from a symlinked checkout', { skip: process.platform === 'win32' }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'explorie-package-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checkout = path.join(root, 'checkout');
+  const source = path.join(root, 'source');
+  await mkdir(path.join(source, 'scripts'), { recursive: true });
+  for (const file of ['package.json', 'scripts/package-plugins.mjs', 'scripts/package-gpui-macos.sh']) {
+    await copyFile(file, path.join(source, file));
+  }
+  await symlink(source, checkout, 'dir');
+  const catalog = path.join(root, 'catalog.json');
+  await writeFile(catalog, '[]');
+  const result = spawnSync('bash', [path.join(checkout, 'scripts/package-gpui-macos.sh')], {
+    env: { ...process.env, EXPLORIE_PLUGIN_CATALOG: catalog },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Official catalog must contain all three plugins/);
 });
 
 test('release order preserves signing, notarization, catalogs and publication gates', async () => {

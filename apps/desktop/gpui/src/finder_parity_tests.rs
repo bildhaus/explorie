@@ -534,6 +534,81 @@ fn column_view_selection_drops_items_the_search_hides(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn search_filters_apply_without_a_name_and_save_the_selected_scope(cx: &mut TestAppContext) {
+    let fixture = SearchFixture::new();
+    fs::write(
+        fixture.root.join(".explorie.json"),
+        r#"{"notes.md":{"status":"review"},"todo.txt":{"status":"review"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("projects/2026/.explorie.json"),
+        r#"{"deep-notes.txt":{"status":"Review"}}"#,
+    )
+    .unwrap();
+    let (view, window) = fixture.open(cx);
+    let click = |window: &mut VisualTestContext, selector: &'static str| {
+        let target = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        window.simulate_click(target.center(), Modifiers::default());
+        window.run_until_parked();
+    };
+    start_search(window, "");
+    click(window, "search-filters");
+    assert!(window.debug_bounds("smart-folder-field-name").is_none());
+    assert!(window.debug_bounds("smart-folder-field-tag").is_some());
+    click(window, "smart-folder-type");
+    click(window, "smart-folder-field-extensions");
+    type_text(window, "txt");
+    click(window, "smart-folder-field-custom");
+    type_text(window, "status=review");
+    click(window, "smart-folder-field-size-min");
+    type_text(window, "4");
+    click(window, "smart-folder-field-modified-after");
+    type_text(window, "2000-01-01");
+    view.update(window, |view, _| {
+        let editor = view.smart_folder_editor.as_ref().unwrap();
+        assert_eq!(editor.custom_field, "status=review", "{editor:?}");
+        assert_eq!(editor.size_min, "4");
+        assert_eq!(editor.modified_after, "2000-01-01");
+    });
+    click(window, "save-smart-folder");
+    wait_until(&view, window, "the filtered listing", |view| {
+        view.search.task.is_none() && visible_names(view) == ["todo.txt"]
+    });
+    view.update(window, |view, _| {
+        assert!(view.browser.smart_folders().is_empty());
+        assert!(!view.listing_search_criteria().unwrap().recursive);
+        assert_eq!(view.browser.filter(), EntryFilter::Files);
+    });
+    click(window, "save-search");
+    view.update(window, |view, _| {
+        let draft = view.smart_folder_editor.as_ref().unwrap();
+        assert!(!draft.recursive);
+        assert_eq!(draft.extensions, "txt");
+        assert_eq!(draft.custom_field, "status=review");
+        assert_eq!(draft.size_min, "4");
+        assert_eq!(draft.modified_after, "2000-01-01");
+    });
+    click(window, "save-smart-folder");
+    click(window, "search-scope-subfolders");
+    wait_until(&view, window, "recursive results", |view| {
+        view.search.task.is_none() && view.browser.visible_entries().len() == 2
+    });
+    click(window, "search-reset-filters");
+    wait_until(&view, window, "original listing", |view| {
+        view.search.filters.is_none() && view.browser.visible_entries().len() == 5
+    });
+    view.update(window, |view, _| {
+        assert_eq!(view.browser.filter(), EntryFilter::All);
+        assert_eq!(view.browser.smart_folders().len(), 1);
+        assert!(!view.browser.smart_folders()[0].criteria().recursive);
+    });
+    fixture.remove();
+}
+
+#[gpui::test]
 fn the_search_field_can_search_subfolders_like_finder(cx: &mut TestAppContext) {
     let fixture = SearchFixture::new();
     let (view, window) = fixture.open(cx);
@@ -1001,4 +1076,69 @@ fn media_shortcut_hints_show_only_where_the_keys_work(cx: &mut TestAppContext) {
     });
     window.run_until_parked();
     assert!(window.debug_bounds("media-shortcut-hint").is_some());
+}
+
+#[gpui::test]
+fn instant_search_indexes_by_choice_and_reveals_the_keyboard_result(cx: &mut TestAppContext) {
+    let fixture = SearchFixture::new();
+    let (view, window) = fixture.open(cx);
+    let click = |window: &mut VisualTestContext, id: &'static str| {
+        let bounds = window
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        window.simulate_click(bounds.center(), Modifiers::default());
+        window.run_until_parked();
+    };
+    let open = |window: &mut VisualTestContext| {
+        press(window, secondary_keystroke("p"));
+        window.run_until_parked();
+        assert!(window.debug_bounds("instant-search").is_some());
+        wait_until(&view, window, "the Instant Search catalog", |view| {
+            view.search.instant.task.is_none()
+        });
+    };
+    open(window);
+    assert!(
+        !fixture
+            .resources
+            .join("cache/instant-search-v1.json")
+            .exists()
+    );
+    click(window, "instant-index");
+    wait_until(&view, window, "the opted-in snapshot", |view| {
+        view.search.instant.task.is_none() && view.search.instant.results.roots.len() == 1
+    });
+    type_text(window, "nts");
+    wait_until(&view, window, "the fuzzy filename results", |view| {
+        view.search.instant.task.is_none() && view.instant_count() == 3
+    });
+    window.simulate_keystrokes("down");
+    view.update(window, |view, _| assert_eq!(view.overlay.selected, 1));
+    window.simulate_keystrokes("up");
+    view.update(window, |view, _| assert_eq!(view.overlay.selected, 0));
+    type_text(window, "txt");
+    wait_until(&view, window, "the refined results", |view| {
+        view.search.instant.task.is_none() && view.instant_count() == 2
+    });
+    window.simulate_keystrokes("down enter");
+    let expected = fixture.root.join("projects/2026/deep-notes.txt");
+    wait_until(&view, window, "the selected file in its folder", |view| {
+        view.browser.selected_path() == Some(&expected)
+            && view.overlay.surface == ControlSurface::Closed
+    });
+    open(window);
+    view.update(window, |view, _| {
+        assert_eq!(view.search.instant.results.history, ["ntstxt"])
+    });
+    click(window, "instant-history");
+    wait_until(&view, window, "the cleared history", |view| {
+        view.search.instant.results.history.is_empty()
+    });
+    click(window, "instant-clear");
+    wait_until(&view, window, "the removed index", |view| {
+        view.search.instant.results.roots.is_empty()
+    });
+    window.simulate_keystrokes("escape");
+    assert!(window.debug_bounds("instant-search").is_none());
+    fixture.remove();
 }

@@ -122,8 +122,10 @@ impl DirectoryWindow {
                 let icon = icon.await;
                 let _ = this.update(cx, |view, cx| {
                     view.visuals.icon_active = view.visuals.icon_active.saturating_sub(1);
-                    if matches!(view.visuals.icons.get(&key), Some(EntryIconState::Loading)) {
-                        view.visuals.icons.set(&key, EntryIconState::Ready(icon));
+                    if matches!(view.visuals.icons.get(&key), Some(EntryIconState::Loading))
+                        && view.visuals.icons.set(&key, EntryIconState::Ready(icon))
+                            == Some(view.visuals.frame)
+                    {
                         cx.notify();
                     }
                     view.start_entry_icon_tasks(cx);
@@ -197,14 +199,14 @@ impl DirectoryWindow {
                 let thumbnail = thumbnail.await;
                 let _ = this.update(cx, |view, cx| {
                     view.visuals.thumbnail_active = view.visuals.thumbnail_active.saturating_sub(1);
+                    let state = thumbnail
+                        .map(EntryThumbnailState::Ready)
+                        .unwrap_or(EntryThumbnailState::Failed);
                     if matches!(
                         view.visuals.thumbnails.get(&key),
                         Some(EntryThumbnailState::Loading)
-                    ) {
-                        let state = thumbnail
-                            .map(EntryThumbnailState::Ready)
-                            .unwrap_or(EntryThumbnailState::Failed);
-                        view.visuals.thumbnails.set(&key, state);
+                    ) && view.visuals.thumbnails.set(&key, state) == Some(view.visuals.frame)
+                    {
                         cx.notify();
                     }
                     view.start_entry_thumbnail_tasks(cx);
@@ -356,14 +358,17 @@ impl<K: Clone + Eq + Hash, V> EntryVisualCache<K, V> {
         self.evict(frame);
     }
 
-    /// Replace the value of a cached key, marking it most recently used.
-    pub(crate) fn set(&mut self, key: &K, value: V) {
-        if let Some(&slot) = self.index.get(key) {
-            let entry = self.slot_mut(slot);
-            entry.value = value;
-            entry.pending = false;
-            self.promote(slot);
+    /// Finish a load without promoting offscreen entries over visible ones.
+    /// Only a key requested by the latest frame needs a redraw.
+    pub(crate) fn set(&mut self, key: &K, value: V) -> Option<u64> {
+        let slot = *self.index.get(key)?;
+        let entry = self.slot_mut(slot);
+        if entry.pending {
+            // A newer request for this key is still queued.
+            return None;
         }
+        entry.value = value;
+        Some(entry.frame)
     }
 
     pub(crate) fn remove(&mut self, key: &K) {
@@ -506,7 +511,7 @@ mod tests {
         cache.insert(4, "ready", 2);
         assert_eq!(keys(&cache), [4, 1, 3]);
         assert!(cache.get(&2).is_none());
-        cache.set(&3, "updated");
+        cache.request(&3, 2);
         assert_eq!(keys(&cache), [3, 4, 1]);
         cache.remove(&4);
         assert_eq!(keys(&cache), [3, 1]);
@@ -518,6 +523,24 @@ mod tests {
         assert_eq!(cache.len(), 3);
         cache.clear();
         assert!(keys(&cache).is_empty() && cache.values().next().is_none());
+    }
+
+    #[test]
+    fn scrolling_past_a_loading_entry_neither_redraws_nor_promotes_it_on_completion() {
+        let mut cache = EntryVisualCache::new(2);
+        cache.insert(1, "loading", 1);
+        cache.mark_started(&1);
+        cache.insert(2, "loading", 2);
+        cache.mark_started(&2);
+        assert_eq!(cache.set(&2, "ready"), Some(2));
+        assert_eq!(cache.set(&1, "offscreen"), Some(1));
+        assert_eq!(cache.get(&1), Some(&"offscreen"));
+        assert_eq!(keys(&cache), [2, 1]);
+        cache.insert(3, "loading", 2);
+        assert_eq!(keys(&cache), [3, 2]);
+        assert_eq!(cache.set(&1, "evicted"), None);
+        assert_eq!(cache.set(&3, "superseded"), None);
+        assert_eq!(cache.get(&3), Some(&"loading"));
     }
 
     #[test]
