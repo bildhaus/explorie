@@ -269,7 +269,17 @@ When a public key is compiled in, every update on every platform must carry a va
 
 Integration ZIPs and catalogs stay inside the build and installed app. Build checksum files remain internal CI evidence. Candidate and publication checks verify that GitHub exposes exactly the two expected installers and that their sizes and SHA-256 digests match the uploaded bytes; publication also requires the exact hashes attested on real machines.
 
-Before creating a new tag, manually verify:
+### Candidate QA
+
+After the tag workflow creates the draft, run `pnpm qa:candidate` on each real machine from the QA checkout matching the draft version. Use an authenticated GitHub CLI with draft access, Git, Rust and Node. Quit Explorie first. Windows needs PowerShell 7 and a clean disposable test account because Inno Setup registers a per-user installation. macOS needs Apple Silicon and Xcode command-line tools. The Mac run uses a temporary home.
+
+The command verifies both draft downloads, simulates GitHub’s published URLs **in memory** through the Rust updater, and checks that the previous version finds both assets while the candidate ignores itself. It installs the latest public release, then runs its Mac replacement helper or the Windows installer with the updater’s exact flags. It checks the installed version, changed settings, payload cleanup and relaunch. A separate disposable profile exercises folder forwarding, forced exit, restored navigation history, disabled plugin defaults and startup of the three bundled integrations with a changing Git folder. Windows also runs the interactive system-open test. Results go under `.release-checks/v<version>/upgrade-<platform>-draft.json`. Compare the hashes with the candidate before recording the observed checks.
+
+The read-only **Candidate upgrade QA** workflow runs the packaged tests on both hosted platforms after a successful tag build. It uses release build artifacts and their checksums because its token cannot read drafts. On hosted Windows it also checks registration, removal and uninstall restoration of the folder handler. Hosted results never fill real-machine attestations.
+
+**Before publication**, record a successful real-machine upgrade as `automaticUpdateReplacedCleanedAndReopened`. The previous public app cannot discover a draft on GitHub. **After publication**, `pnpm qa:published` checks the anonymous latest-release feed against the exact tested hashes in the proof file. This step runs automatically on tags containing the updated publish workflow. For older tags including v0.0.2 run it from the QA checkout. Verify the actual update prompt on a retained previous install once the release is public.
+
+Complete these remaining interactive checks before publication:
 
 - Launch the generated app on the target OS.
 - Open folders in List, Grid, and Column views.
@@ -277,7 +287,7 @@ Before creating a new tag, manually verify:
 - Exercise copy, move, rename, delete/trash, undo/redo, archive, and extract flows on disposable files.
 - Reopen the app and confirm persisted settings.
 - Confirm Windows and macOS packaged-app behavior on real machines.
-- Install the previous public version on each platform, accept the in-app update, and verify it replaces the app, preserves settings, removes the update payload and backup, and reopens at the new version. Install the Windows package, verify the completion-page cleanup removes the downloaded installer, run `cargo test -p explorie-native-services integration::tests::windows_system_open_produces_a_real_shell_side_effect -- --exact --ignored` from an interactive Windows session, verify the System Integration toggle routes folder opens to Explorie and restores the prior handler when disabled or uninstalled, and confirm the unsigned warning is expected. Install the macOS package, verify Explorie offers to eject the mounted release image and moves its DMG to Trash, and verify signing/notarization plus both installer SHA-256 digests.
+- Install the Windows package, verify the completion-page cleanup removes the downloaded installer, verify the System Integration toggle routes folder opens to Explorie and restores the prior handler when disabled or uninstalled, and confirm the unsigned warning is expected. Install the macOS package, verify Explorie offers to eject the mounted release image and moves its DMG to Trash, and verify signing/notarization plus both installer SHA-256 digests.
 
 Create a per-candidate real-machine evidence file with `pnpm platform:proof:init`, fill in the exact artifact names and SHA-256 hashes, then mark each observed check. `pnpm platform:proof:verify` rejects wrong artifact names, missing Windows multi-window/DnD/mixed-DPI/crash/folder-handler proof, and missing macOS multi-window/DnD/multi-monitor/crash/signing/notarization/Gatekeeper proof. It prints the two tested hashes to paste into the protected publication dispatch. The evidence stays under ignored `.release-checks/`; archive it alongside the candidate checksums before enabling the workflow attestations.
 

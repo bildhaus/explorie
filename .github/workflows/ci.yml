@@ -292,6 +292,12 @@ jobs:
           RUST_BACKTRACE: 1
         run: cargo nextest run --locked --profile ci --workspace
 
+      - name: Verify Windows system-open through the native shell
+        timeout-minutes: 5
+        run: >-
+          cargo nextest run --locked --profile ci --workspace --run-ignored only
+          -E 'test(=integration::tests::windows_system_open_produces_a_real_shell_side_effect)'
+
       - name: Build GPUI Windows release
         # A dependency change misses the Rust cache; a cold build has taken
         # 14 to more than 20 minutes on hosted runners.
