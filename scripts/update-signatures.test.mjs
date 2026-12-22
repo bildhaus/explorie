@@ -156,6 +156,8 @@ test('the signing command enforces key configuration both ways', async () => {
     const run = (command, publicKey, env = {}) =>
       main([command, '--public-key', publicKey, '--notes', notes, windows, macos], env);
 
+    await assert.rejects(main(['require-key', '--public-key', unconfigured]), /has no public key/);
+    assert.match(await main(['require-key', '--public-key', configured]), /is configured/);
     assert.match(await run('sign', unconfigured), /not configured/);
     assert.equal(await readFile(notes, 'utf8'), '## Changes\n');
     assert.match(await run('verify', unconfigured), /not configured/);
