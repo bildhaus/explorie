@@ -23,6 +23,17 @@ use ureq::unversioned::transport::{
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
+/// The TLS provider for the pinned connection to the local Syncthing instance.
+///
+/// rustls deprecated its ring provider because ring has no post-quantum key
+/// exchange. That protects recorded network traffic, and this connection never
+/// leaves the machine. The alternative, aws-lc-rs, would add a C toolchain to
+/// every build.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[derive(Debug)]
 struct LocalCertificate(CertificateDer<'static>);
 impl ServerCertVerifier for LocalCertificate {
@@ -52,7 +63,7 @@ impl ServerCertVerifier for LocalCertificate {
             message,
             cert,
             signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crypto_provider().signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -65,11 +76,11 @@ impl ServerCertVerifier for LocalCertificate {
             message,
             cert,
             signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crypto_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -274,14 +285,12 @@ fn load_connection(path: &Path) -> Result<Connection, String> {
             .next()
             .ok_or("Local HTTPS certificate is missing")?
             .map_err(|_| "Local HTTPS certificate is invalid")?;
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "TLS configuration is unsupported")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(LocalCertificate(certificate)))
-        .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "TLS configuration is unsupported")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LocalCertificate(certificate)))
+            .with_no_client_auth();
         tls = Some(Arc::new(config));
     }
     let mut folders = Vec::new();
@@ -839,14 +848,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(PRIVATE_KEY).unwrap();
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)
-            .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate], key)
+                .unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();

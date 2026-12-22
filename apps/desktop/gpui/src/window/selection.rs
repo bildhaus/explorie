@@ -204,13 +204,21 @@ impl DirectoryWindow {
         ))
     }
 
-    pub(crate) fn marquee_paths(&self, layout: MarqueeLayout) -> Vec<PathBuf> {
+    pub(crate) fn marquee_paths(&self, layout: MarqueeLayout) -> Vec<Option<PathBuf>> {
+        let entries = self.browser.visible_entries();
         match layout {
-            MarqueeLayout::List { .. } | MarqueeLayout::Grid(_) => self
-                .browser
-                .visible_entries()
+            MarqueeLayout::List { .. } => {
+                let groups = self.list_groups(&self.browser);
+                (0..entries.len() + groups.len())
+                    .map(|row| match list_row(groups, row) {
+                        ListRow::Heading(_) => None,
+                        ListRow::Entry(index) => Some(entries.get(index)?.path.clone()),
+                    })
+                    .collect()
+            }
+            MarqueeLayout::Grid(_) => entries
                 .iter()
-                .map(|entry| entry.path.clone())
+                .map(|entry| Some(entry.path.clone()))
                 .collect(),
             MarqueeLayout::Column { index, .. } => self
                 .column_view
@@ -221,7 +229,7 @@ impl DirectoryWindow {
                     column
                         .visible_entries(&self.browser)
                         .iter()
-                        .map(|entry| entry.path.clone())
+                        .map(|entry| Some(entry.path.clone()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -337,7 +345,7 @@ impl DirectoryWindow {
                 };
                 let paths = hits
                     .into_iter()
-                    .filter_map(|index| marquee.paths.get(index).cloned());
+                    .filter_map(|index| marquee.paths.get(index).cloned().flatten());
                 if marquee.additive {
                     Some(
                         marquee

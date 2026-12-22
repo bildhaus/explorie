@@ -83,6 +83,7 @@ pub(crate) fn undo_action_item_count(action: &UndoAction) -> usize {
         UndoAction::Copy { targets, .. } => targets.len(),
         UndoAction::Move { pairs, .. } | UndoAction::BatchRename { pairs } => pairs.len(),
         UndoAction::Create { .. } | UndoAction::Rename { .. } => 1,
+        UndoAction::Sync { receipt } => receipt.len(),
     }
 }
 
@@ -175,6 +176,24 @@ pub(crate) async fn undo_action_with_progress(
                 on_update(UndoProgressUpdate::ItemCompleted);
             }
             Ok(UndoAction::Trash { items })
+        }
+        UndoAction::Sync { receipt } => {
+            let shared = Arc::new(receipt.clone());
+            services
+                .mutations
+                .check_sync_undo(Arc::clone(&shared))
+                .await?;
+            for index in 0..shared.len() {
+                if cancellation.load(Ordering::Acquire) {
+                    return Err(undo_cancelled_error());
+                }
+                services
+                    .mutations
+                    .undo_synced_file(Arc::clone(&shared), index)
+                    .await?;
+                on_update(UndoProgressUpdate::ItemCompleted);
+            }
+            Ok(UndoAction::Sync { receipt })
         }
         UndoAction::Copy {
             request,
@@ -406,6 +425,29 @@ pub(crate) async fn redo_action(
             }
             Ok(UndoAction::Trash {
                 items: result.trashed,
+            })
+        }
+        UndoAction::Sync { receipt } => {
+            let outcome = services
+                .mutations
+                .sync_files(
+                    Arc::clone(receipt.plan()),
+                    receipt.selected(),
+                    Arc::default(),
+                    Arc::default(),
+                )
+                .await?;
+            if let Some(error) = outcome.error {
+                return Err(error);
+            }
+            if !outcome.receipt.undoable() {
+                return Err(ServiceError::new(
+                    ErrorCode::Io,
+                    "Files synced. Restore replaced versions from the system Trash.",
+                ));
+            }
+            Ok(UndoAction::Sync {
+                receipt: outcome.receipt,
             })
         }
         UndoAction::Copy { request, .. } => {

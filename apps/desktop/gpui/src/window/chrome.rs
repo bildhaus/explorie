@@ -1284,7 +1284,7 @@ impl DirectoryWindow {
         } else {
             184.0
         };
-        let sort_menu = [
+        let mut sort_menu = [
             SortKey::Name,
             SortKey::Kind,
             SortKey::Size,
@@ -1324,6 +1324,23 @@ impl DirectoryWindow {
             .into_any_element()
         })
         .collect::<Vec<_>>();
+        if self.browser.view_mode() == ViewMode::List {
+            sort_menu.push(toolbar_menu_separator(palette));
+            sort_menu.push(
+                toolbar_menu_item(
+                    "toolbar-group-items",
+                    "Show groups",
+                    "list",
+                    palette,
+                    self.settings.view.group_items,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_toolbar_menu(cx);
+                    this.toggle_groups(cx);
+                }))
+                .into_any_element(),
+            );
+        }
         let filter_menu = [EntryFilter::All, EntryFilter::Folders, EntryFilter::Files]
             .into_iter()
             .map(|filter| {

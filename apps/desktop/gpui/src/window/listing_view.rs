@@ -398,8 +398,53 @@ impl DirectoryWindow {
         )
     }
 
+    /// The headings `browser` shows as a list; empty when grouping is off.
+    pub(crate) fn list_groups<'a>(&self, browser: &'a BrowserState) -> &'a [EntryGroup] {
+        if self.settings.view.group_items {
+            browser.list_groups()
+        } else {
+            &[]
+        }
+    }
+
+    /// A group heading, as tall as a file so every list row stays uniform.
+    pub(crate) fn render_list_heading(
+        &self,
+        id: &'static str,
+        index: usize,
+        group: &EntryGroup,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let count = group.entries.len();
+        let items = if count == 1 { "item" } else { "items" };
+        div()
+            .id((id, index))
+            .debug_selector(move || format!("{id}-{index}"))
+            .role(Role::Heading)
+            .aria_label(format!("{}, {count} {items}", group.label))
+            .flex()
+            .w_full()
+            .h(px(self.settings.appearance.list_row_height as f32))
+            .items_center()
+            .gap_2()
+            .px_3()
+            .bg(palette.surface)
+            .text_xs()
+            .text_color(palette.muted)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(group.label.clone()),
+            )
+            .child(div().flex_none().child(count.to_string()))
+            .into_any_element()
+    }
+
     pub(crate) fn render_list_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.browser.visible_entries().len();
+        let row_count = count + self.list_groups(&self.browser).len();
         let marquee_layout = MarqueeLayout::List {
             row_height: self.settings.appearance.list_row_height as f32,
         };
@@ -415,7 +460,7 @@ impl DirectoryWindow {
         let (columns, size_width, modified_width) = self.list_column_layout();
         let list = uniform_list(
             "listing-results",
-            count,
+            row_count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 #[cfg(test)]
                 {
@@ -424,7 +469,19 @@ impl DirectoryWindow {
                 }
                 this.reserve_entry_visuals(range.len());
                 let mut rows = Vec::with_capacity(range.end - range.start);
-                for index in range {
+                for row in range {
+                    let groups = this.list_groups(&this.browser);
+                    let index = match list_row(groups, row) {
+                        ListRow::Heading(group) => {
+                            rows.push(this.render_list_heading(
+                                "list-group",
+                                group,
+                                &groups[group],
+                            ));
+                            continue;
+                        }
+                        ListRow::Entry(index) => index,
+                    };
                     let Some(entry) = this.browser.visible_entries().get(index).cloned() else {
                         continue;
                     };

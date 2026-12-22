@@ -482,6 +482,7 @@ impl DirectoryWindow {
         let split = self.split.as_ref()?;
         let peer = self.browser.tab_browser(split.peer)?;
         let count = peer.visible_entries().len();
+        let row_count = count + self.list_groups(peer).len();
         let palette = self.palette;
         let message = match &split.state {
             ListingState::Loading => Some("Loading files…".to_string()),
@@ -499,15 +500,27 @@ impl DirectoryWindow {
         } else {
             uniform_list(
                 "peer-list",
-                count,
+                row_count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     let Some(id) = this.split.as_ref().map(|s| s.peer) else {
                         return Vec::new();
                     };
                     this.reserve_entry_visuals(range.len());
                     range
-                        .filter_map(|index| {
+                        .filter_map(|row| {
                             let peer = this.browser.tab_browser(id)?;
+                            let groups = this.list_groups(peer);
+                            let index = match list_row(groups, row) {
+                                ListRow::Heading(group) => {
+                                    let heading = &groups[group];
+                                    return Some(this.render_list_heading(
+                                        "peer-group",
+                                        group,
+                                        heading,
+                                    ));
+                                }
+                                ListRow::Entry(index) => index,
+                            };
                             let entry = peer.visible_entries().get(index)?.clone();
                             let path = entry.path.clone();
                             let name = file_name(&entry);
@@ -563,7 +576,8 @@ impl DirectoryWindow {
                                                 cx.notify();
                                             },
                                         ),
-                                    ),
+                                    )
+                                    .into_any_element(),
                             )
                         })
                         .collect()

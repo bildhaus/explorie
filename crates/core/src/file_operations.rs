@@ -851,6 +851,90 @@ fn copy_plan<F: FnMut(FileOperationProgress)>(
     result
 }
 
+/// What undoing one synced file needs: the file that was written, and the
+/// version it replaced.
+#[derive(Debug, Clone)]
+pub struct SyncedCopy {
+    snapshot: FileTreeSnapshot,
+    replaced: Option<TrashedItem>,
+    undoable: bool,
+}
+
+impl SyncedCopy {
+    /// False when a file was replaced and the Trash gave no way to find it.
+    pub fn undoable(&self) -> bool {
+        self.undoable
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.snapshot.estimated_bytes()
+            + self
+                .replaced
+                .as_ref()
+                .map_or(0, TrashedItem::estimated_bytes)
+    }
+
+    /// Fails if the file at `target` is no longer the one sync wrote. A file
+    /// that is gone passes: there is nothing left to protect.
+    pub fn check(&self, target: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) if path_matches_snapshot(target, &self.snapshot)? => Ok(()),
+            Ok(_) => Err(changed_since_sync()),
+        }
+    }
+
+    /// Put back what was at `target` before the sync. The synced copy goes to
+    /// the Trash, and stays in place if the previous version can't return.
+    pub fn undo(&self, target: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return self.replaced.as_ref().map_or(Ok(()), TrashedItem::restore);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let holder = temporary_sibling(target, "undone");
+        let undone = holder.join(
+            target
+                .file_name()
+                .ok_or_else(|| io::Error::other("Missing target name"))?,
+        );
+        fs::create_dir(&holder)?;
+        let result = (|| {
+            rename_noreplace(target, &undone)?;
+            // Check the file that was moved aside, so nothing can change in
+            // between.
+            let restored = match path_matches_snapshot(&undone, &self.snapshot) {
+                Ok(true) => self.replaced.as_ref().map_or(Ok(()), TrashedItem::restore),
+                Ok(false) => Err(changed_since_sync()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = restored {
+                return Err(restore_quarantine(&undone, target, error));
+            }
+            move_to_trash(std::slice::from_ref(&undone), TrashPurpose::ReplacedItem).map_err(
+                |error| {
+                    io::Error::other(format!(
+                        "Trash failed, the synced copy was kept at {}: {error}",
+                        undone.display()
+                    ))
+                },
+            )
+        })();
+        let _ = fs::remove_dir(holder);
+        result
+    }
+}
+
+fn changed_since_sync() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "File changed after the sync; refusing to replace it",
+    )
+}
+
 /// Stage one regular file using the normal platform copy path. The sync
 /// caller checks the staged content and, on replacement, the exact displaced
 /// file before publication. Never fall back to deletion if Trash is unavailable.
@@ -861,7 +945,7 @@ pub fn copy_file_for_sync(
     replace: bool,
     check_stage: impl FnOnce(&Path) -> io::Result<()>,
     check_backup: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<SyncedCopy> {
     check_cancelled(cancelled)?;
     let metadata = fs::symlink_metadata(source)?;
     if !metadata.is_file() || super::is_cloud_placeholder(&metadata) {
@@ -882,9 +966,15 @@ pub fn copy_file_for_sync(
     let result = (|| {
         copy_file(source, &stage, &entry, cancelled, &mut tracker)?;
         check_stage(&stage)?;
+        let snapshot = file_tree_snapshot(&plan_source(&stage)?);
         check_cancelled(cancelled)?;
         if !replace {
-            return rename_noreplace(&stage, target);
+            rename_noreplace(&stage, target)?;
+            return Ok(SyncedCopy {
+                snapshot,
+                replaced: None,
+                undoable: true,
+            });
         }
 
         let holder = temporary_sibling(target, "previous");
@@ -902,17 +992,19 @@ pub fn copy_file_for_sync(
             if let Err(error) = publish {
                 return Err(restore_quarantine(&backup, target, error));
             }
-            move_to_trash(std::slice::from_ref(&backup), TrashPurpose::ReplacedItem).map_err(
-                |error| {
-                    io::Error::other(format!(
-                        "Replacement saved. Trash failed, previous version retained at {}: {error}",
-                        backup.display()
-                    ))
-                },
-            )
+            trashed::move_displaced(&backup, target).map_err(|error| {
+                io::Error::other(format!(
+                    "Replacement saved. Trash failed, previous version retained at {}: {error}",
+                    backup.display()
+                ))
+            })
         })();
         let _ = fs::remove_dir(holder);
-        result
+        result.map(|replaced| SyncedCopy {
+            snapshot,
+            undoable: replaced.is_some(),
+            replaced,
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(stage);
@@ -2860,6 +2952,64 @@ mod tests {
             b"old"
         );
         assert!(explorie_leftovers(&destination).is_empty());
+    }
+
+    /// The fake Trash is called `.Trash` so macOS receipts accept it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn synced_copies_undo_to_the_previous_version_and_refuse_later_edits() {
+        let temp = tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source.txt");
+        let target = root.join("destination/item.txt");
+        let trash_directory = root.join(".Trash");
+        fs::create_dir(root.join("destination")).unwrap();
+        fs::write(&source, b"new").unwrap();
+        let _trash = FakeTrashGuard::install(&trash_directory, None);
+        let sync = |replace| {
+            copy_file_for_sync(
+                &source,
+                &target,
+                &AtomicBool::new(false),
+                replace,
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        let leftovers = || explorie_leftovers(target.parent().unwrap());
+
+        // A new file goes to the Trash.
+        let created = sync(false);
+        assert!(created.undoable());
+        created.undo(&target).unwrap();
+        assert!(!target.exists());
+
+        // A replaced file comes back, and the synced copy goes to the Trash.
+        fs::write(&target, b"previous").unwrap();
+        let replaced = sync(true);
+        assert!(replaced.undoable());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        replaced.check(&target).unwrap();
+        replaced.undo(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert!(leftovers().is_empty());
+
+        // An edit made after the sync is never moved or replaced.
+        let replaced = sync(true);
+        fs::write(&target, b"edited later").unwrap();
+        assert!(replaced.check(&target).is_err());
+        let error = replaced.undo(&target).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"edited later");
+        assert!(leftovers().is_empty());
+
+        // When the previous version can't return, the synced copy stays.
+        let replaced = sync(true);
+        fs::remove_dir_all(&trash_directory).unwrap();
+        replaced.undo(&target).unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(leftovers().is_empty());
     }
 
     #[test]

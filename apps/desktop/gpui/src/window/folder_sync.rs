@@ -273,8 +273,6 @@ impl DirectoryWindow {
         let selected = dialog.selected.iter().copied().collect();
         dialog.progress.store(0, Ordering::Relaxed);
         dialog.phase = Phase::Applying;
-        // A replacement may already be published when trashing its backup fails.
-        self.undo_ledger.clear();
         let task = self.services.mutations.sync_files(
             plan,
             selected,
@@ -288,8 +286,22 @@ impl DirectoryWindow {
             let _ = this.update(cx, |view, cx| {
                 view.mutation.in_progress = false;
                 let message = match result {
-                    Ok(1) => "Sync finished. Copied 1 file.".to_string(),
-                    Ok(count) => format!("Sync finished. Copied {count} files."),
+                    Ok(outcome) => {
+                        let mut message = match (&outcome.error, outcome.receipt.len()) {
+                            (Some(error), _) => format!("Sync stopped. {error}"),
+                            (None, 1) => "Sync finished. Copied 1 file.".to_string(),
+                            (None, count) => format!("Sync finished. Copied {count} files."),
+                        };
+                        if !outcome.receipt.undoable() {
+                            // Never let Undo fall through to an older operation.
+                            view.undo_ledger.clear();
+                            message.push_str(" Replaced versions are in the system Trash.");
+                        } else if !outcome.receipt.is_empty() {
+                            view.undo_ledger.push(UndoRecord::synced(outcome.receipt));
+                            message.push_str(" Undo can put things back.");
+                        }
+                        message
+                    }
                     Err(error) => format!("Sync stopped. {error}"),
                 };
                 if let Some(dialog) = view.folder_sync.as_mut() {
@@ -935,6 +947,12 @@ mod tests {
         assert_eq!(fs::read(right.join("nested/new")).unwrap(), b"copy");
         assert_eq!(fs::read(right.join("existing")).unwrap(), b"keep");
         assert_eq!(fs::read(right.join("extra")).unwrap(), b"destination only");
+        view.update(window, |v, _| {
+            assert_eq!(
+                v.undo_ledger.undo_label(SystemTime::now()),
+                "Undo Sync “new” to “right”"
+            );
+        });
         click(window, "sync-close");
         view.update(window, |v, _| {
             assert!(v.folder_sync.is_none() && !v.mutation.in_progress)

@@ -338,7 +338,7 @@ impl MutationService {
         selected: Vec<usize>,
         cancelled: Arc<AtomicBool>,
         progress: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> BlockingTask<usize> {
+    ) -> BlockingTask<crate::folder_sync::FolderSyncOutcome> {
         let shared = Arc::clone(&self.shared);
         let guard = ActiveOperation::new(Arc::clone(&shared));
         let job_id = format!("sync-{}", Uuid::new_v4());
@@ -353,7 +353,32 @@ impl MutationService {
                 progress.store(n, Ordering::Relaxed);
             });
             remove_job(&shared, &job_id);
-            result
+            Ok(result)
+        })
+    }
+
+    /// Confirm that every synced file is as the sync left it.
+    pub fn check_sync_undo(
+        &self,
+        receipt: Arc<crate::folder_sync::FolderSyncReceipt>,
+    ) -> BlockingTask<()> {
+        self.context.spawn_blocking(move || receipt.check_undo())
+    }
+
+    /// Undo one synced file, and after the last one the folders the sync made.
+    pub fn undo_synced_file(
+        &self,
+        receipt: Arc<crate::folder_sync::FolderSyncReceipt>,
+        index: usize,
+    ) -> BlockingTask<()> {
+        let guard = ActiveOperation::new(Arc::clone(&self.shared));
+        self.context.spawn_blocking(move || {
+            let _guard = guard;
+            receipt.undo_file(index)?;
+            if index + 1 == receipt.len() {
+                receipt.remove_created_folders();
+            }
+            Ok(())
         })
     }
 

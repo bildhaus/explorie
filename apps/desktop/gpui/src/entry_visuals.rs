@@ -124,6 +124,42 @@ impl SizeUnits {
         }
     }
 
+    /// A size typed as `10 MB`, `1.5gb`, `500k` or plain bytes.
+    pub(crate) fn parse(self, value: &str) -> Option<u64> {
+        let value = value.trim();
+        let split = value
+            .find(|character: char| !character.is_ascii_digit() && character != '.')
+            .unwrap_or(value.len());
+        let (number, unit) = value.split_at(split);
+        let exponent = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" | "byte" | "bytes" => return number.parse().ok(),
+            "k" | "kb" => 1,
+            "m" | "mb" => 2,
+            "g" | "gb" => 3,
+            "t" | "tb" => 4,
+            _ => return None,
+        };
+        let bytes = (number.parse::<f64>().ok()? * self.base().powi(exponent)).round();
+        // Past 2^53 an f64 no longer holds every whole byte.
+        (bytes <= 9_007_199_254_740_992.0).then_some(bytes as u64)
+    }
+
+    /// `bytes` in the largest unit that keeps it a whole number, so
+    /// [`parse`](Self::parse) reads back exactly the same size.
+    pub(crate) fn format_exact(self, bytes: u64) -> String {
+        let base = self.base() as u64;
+        let mut value = bytes;
+        let mut unit = 0;
+        while unit < 4 && value >= base && value.is_multiple_of(base) {
+            value /= base;
+            unit += 1;
+        }
+        match unit {
+            0 => bytes.to_string(),
+            _ => format!("{value} {}", ["B", "KB", "MB", "GB", "TB"][unit]),
+        }
+    }
+
     /// Scales `bytes` to the largest unit below `units.len()` whose value,
     /// rounded to the precision `decimals` picks, stays under one step up,
     /// so 999,999 bytes reads "1.0 MB" rather than "1000.0 KB".

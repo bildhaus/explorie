@@ -23,7 +23,7 @@ const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 const MIN_UPDATE_BYTES: u64 = 1024 * 1024;
 /// The minisign public key that update payloads must be signed with. The
 /// checked-in file carries no key until a maintainer configures signing (see
-/// "Update signing" in README.md); `EXPLORIE_UPDATE_PUBLIC_KEY` can override it
+/// "Update signing" in docs/releasing.md); `EXPLORIE_UPDATE_PUBLIC_KEY` can override it
 /// at build time. Once a key is compiled in, every update needs a valid
 /// signature on every platform; without one, updates rely on GitHub's
 /// SHA-256 digest alone.

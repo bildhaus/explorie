@@ -68,7 +68,8 @@ pub(crate) struct SelectionMarquee {
     pub(crate) additive: bool,
     pub(crate) layout: MarqueeLayout,
     pub(crate) initial_selection: BTreeSet<PathBuf>,
-    pub(crate) paths: Vec<PathBuf>,
+    /// The path in each row or grid cell; `None` for a list heading.
+    pub(crate) paths: Vec<Option<PathBuf>>,
 }
 
 impl SelectionMarquee {

@@ -36,7 +36,7 @@ impl DirectoryWindow {
         let criteria = self.search_criteria(self.browser.path(), "");
         let mut draft = SmartFolderDraft::new(None, String::new(), criteria);
         draft.filters_only = true;
-        draft.field = SmartFolderField::Extensions;
+        draft.field = SmartFolderField::ContentSearch;
         self.open_search_editor(draft, cx);
     }
 

@@ -249,6 +249,17 @@ async function verifyCommand({ publicKeyFile, notesFile, assets }) {
   return `Verified update signatures for ${assets.length} payload(s)`;
 }
 
+/** Stop a release before it builds when nothing could verify its updates. */
+async function requireKeyCommand(publicKeyFile) {
+  if (!(await loadPublicKey(publicKeyFile))) {
+    throw new Error(
+      `${path.basename(publicKeyFile)} has no public key, so installed apps could not verify updates. ` +
+        'Follow "Update signing" in docs/releasing.md before tagging a release.',
+    );
+  }
+  return 'An update public key is configured.';
+}
+
 export async function main(argv, env = process.env) {
   const [command, ...rest] = argv;
   let publicKeyFile = PUBLIC_KEY_FILE;
@@ -259,8 +270,14 @@ export async function main(argv, env = process.env) {
     else if (rest[index] === '--notes') notesFile = rest[++index];
     else assets.push(rest[index]);
   }
+  if (command === 'require-key' && !notesFile && assets.length === 0) {
+    return requireKeyCommand(publicKeyFile);
+  }
   if (!['sign', 'verify'].includes(command) || !notesFile || assets.length === 0) {
-    throw new Error('Usage: update-signatures.mjs sign|verify --notes <file> [--public-key <file>] <asset>...');
+    throw new Error(
+      'Usage: update-signatures.mjs sign|verify --notes <file> [--public-key <file>] <asset>...\n' +
+        '       update-signatures.mjs require-key [--public-key <file>]',
+    );
   }
   const options = { publicKeyFile, notesFile, assets, env };
   return command === 'sign' ? signCommand(options) : verifyCommand(options);

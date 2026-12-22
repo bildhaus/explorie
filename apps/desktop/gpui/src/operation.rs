@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use explorie_core::TrashedItem;
+use explorie_native_services::folder_sync::FolderSyncReceipt;
 use explorie_native_services::{
     FileOperationEvent, FileOperationProgress, FileOperationRequest, FileOperationResult,
     FileOperationState, FileTreeSnapshot,
@@ -471,6 +472,9 @@ pub enum UndoAction {
     BatchRename {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
+    Sync {
+        receipt: FolderSyncReceipt,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -533,8 +537,8 @@ fn expected_path(path: PathBuf) -> ExpectedPathState {
 
 fn undo_paths(action: &UndoAction) -> Vec<PathBuf> {
     match action {
-        // The receipt checks the trashed identity and destination on the worker.
-        UndoAction::Trash { .. } => Vec::new(),
+        // Their receipts check every path on the worker.
+        UndoAction::Trash { .. } | UndoAction::Sync { .. } => Vec::new(),
         UndoAction::Copy { targets, .. } => targets.clone(),
         UndoAction::Move { pairs, .. } => pairs.iter().map(|(_, target)| target.clone()).collect(),
         UndoAction::Create { path, .. } => vec![path.clone()],
@@ -549,6 +553,8 @@ fn redo_paths(action: &UndoAction) -> Vec<PathBuf> {
             .iter()
             .map(|item| item.original().to_owned())
             .collect(),
+        // Redo compares contents with the plan again before each copy.
+        UndoAction::Sync { .. } => Vec::new(),
         UndoAction::Copy {
             request, targets, ..
         } => request
@@ -623,6 +629,10 @@ impl UndoRecord {
         Self::new(UndoAction::BatchRename { pairs })
     }
 
+    pub fn synced(receipt: FolderSyncReceipt) -> Self {
+        Self::new(UndoAction::Sync { receipt })
+    }
+
     fn new(action: UndoAction) -> Self {
         Self {
             created_at: SystemTime::now(),
@@ -666,12 +676,21 @@ impl UndoRecord {
                 format!("Rename {} to {}", name(before), name(after))
             }
             UndoAction::BatchRename { pairs } => format!("Rename {} items", pairs.len()),
+            UndoAction::Sync { receipt } => format!(
+                "Sync {} to {}",
+                items(receipt.first_target().as_deref(), receipt.len()),
+                name(&receipt.plan().destination)
+            ),
         }
     }
 
     pub fn keep_unrestored_items(&mut self, completed: usize) {
-        if let UndoAction::Trash { items } = &mut self.action {
-            items.drain(..completed);
+        match &mut self.action {
+            UndoAction::Trash { items } => {
+                items.drain(..completed);
+            }
+            UndoAction::Sync { receipt } => receipt.forget_first(completed),
+            _ => {}
         }
     }
 
@@ -863,6 +882,7 @@ fn action_path_bytes(action: &UndoAction) -> usize {
             .iter()
             .map(|(before, after)| path_bytes(before) + path_bytes(after))
             .sum(),
+        UndoAction::Sync { receipt } => receipt.estimated_bytes(),
     }
 }
 

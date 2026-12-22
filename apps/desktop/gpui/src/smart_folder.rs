@@ -1,8 +1,16 @@
 use std::path::PathBuf;
 
-use chrono::NaiveDate;
-use explorie_native_services::{CombineMode, SearchCriteria, SearchType};
+use chrono::{DateTime, Local, NaiveDate};
+use explorie_native_services::{
+    CombineMode, SearchCriteria, SearchType, local_day_end, local_day_start,
+};
 use regex::RegexBuilder;
+
+use crate::entry_visuals::SizeUnits;
+
+/// About 100 years, which keeps every relative date after 1970 reachable.
+const MAX_DAYS_AGO: u32 = 36_500;
+const DAY_MILLIS: u64 = 86_400_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SmartFolderField {
@@ -36,7 +44,8 @@ impl SmartFolderField {
         Self::ModifiedBefore,
     ];
 
-    pub(crate) const FILTERS: [Self; 7] = [
+    pub(crate) const FILTERS: [Self; 8] = [
+        Self::ContentSearch,
         Self::Extensions,
         Self::Tag,
         Self::CustomField,
@@ -74,8 +83,8 @@ impl SmartFolderField {
             Self::Tag if cfg!(target_os = "macos") => "Finder tag, e.g. Work",
             Self::Tag => "A tag from .explorie.json, e.g. Work",
             Self::CustomField => "Field=value, e.g. status=review",
-            Self::SizeMin | Self::SizeMax => "Bytes; leave empty for no limit",
-            Self::ModifiedAfter | Self::ModifiedBefore => "YYYY-MM-DD; leave empty for no limit",
+            Self::SizeMin | Self::SizeMax => "For example 500 KB, 10 MB or 1.5 GB",
+            Self::ModifiedAfter | Self::ModifiedBefore => "7 days, 2 weeks, today or 2026-01-31",
         }
     }
 
@@ -151,10 +160,10 @@ impl SmartFolderDraft {
                 .map(|(key, value)| format!("{key}={value}"))
                 .unwrap_or_default(),
             filters_only: false,
-            size_min: optional_number(criteria.size_min),
-            size_max: optional_number(criteria.size_max),
-            modified_after: optional_date(criteria.modified_after),
-            modified_before: optional_date(criteria.modified_before),
+            size_min: optional_size(criteria.size_min),
+            size_max: optional_size(criteria.size_max),
+            modified_after: date_text(criteria.modified_after, criteria.modified_after_days_ago),
+            modified_before: date_text(criteria.modified_before, criteria.modified_before_days_ago),
             name_regex: criteria.name_regex,
             type_filter: criteria.type_filter,
             recursive: criteria.recursive,
@@ -309,15 +318,17 @@ impl SmartFolderDraft {
             Some((key.to_string(), value.to_string()))
         };
 
-        let size_min = optional_u64(&self.size_min, "Minimum size")?;
-        let size_max = optional_u64(&self.size_max, "Maximum size")?;
+        let size_min = parse_size(&self.size_min, "Minimum size")?;
+        let size_max = parse_size(&self.size_max, "Maximum size")?;
         if matches!((size_min, size_max), (Some(minimum), Some(maximum)) if minimum > maximum) {
             return Err("Minimum size cannot exceed maximum size".to_string());
         }
 
-        let modified_after = optional_date_millis(&self.modified_after, false)?;
-        let modified_before = optional_date_millis(&self.modified_before, true)?;
-        if matches!((modified_after, modified_before), (Some(after), Some(before)) if after > before)
+        let modified_after = parse_date(&self.modified_after)?;
+        let modified_before = parse_date(&self.modified_before)?;
+        let today = Local::now().date_naive();
+        if let (Some(after), Some(before)) = (modified_after, modified_before)
+            && after.day(today) > before.day(today)
         {
             return Err("Modified-after date cannot follow modified-before date".to_string());
         }
@@ -329,8 +340,10 @@ impl SmartFolderDraft {
             type_filter: self.type_filter,
             size_min,
             size_max,
-            modified_after,
-            modified_before,
+            modified_after: day_bound(modified_after, local_day_start)?,
+            modified_before: day_bound(modified_before, local_day_end)?,
+            modified_after_days_ago: modified_after.and_then(DateInput::days_ago),
+            modified_before_days_ago: modified_before.and_then(DateInput::days_ago),
             content_search: optional_text(&self.content_search),
             search_paths: Vec::new(),
             recursive: self.recursive,
@@ -347,50 +360,123 @@ fn optional_text(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-fn optional_number(value: Option<u64>) -> String {
-    value.map_or_else(String::new, |value| value.to_string())
+fn optional_size(value: Option<u64>) -> String {
+    value.map_or_else(String::new, |bytes| SizeUnits::PLATFORM.format_exact(bytes))
 }
 
-fn optional_u64(value: &str, label: &str) -> Result<Option<u64>, String> {
-    let value = value.trim();
-    if value.is_empty() {
+fn parse_size(value: &str, label: &str) -> Result<Option<u64>, String> {
+    if value.trim().is_empty() {
         return Ok(None);
     }
-    value
-        .parse::<u64>()
+    SizeUnits::PLATFORM
+        .parse(value)
         .map(Some)
-        .map_err(|_| format!("{label} must be a whole number of bytes"))
+        .ok_or_else(|| format!("{label} must be a size such as 500 KB or 1.5 GB"))
 }
 
-fn optional_date(value: Option<u64>) -> String {
-    let Some(value) = value.and_then(|value| i64::try_from(value).ok()) else {
+/// A date typed into a filter: a fixed day, or one counted back from today
+/// that a saved search works out again each time it runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DateInput {
+    Day(NaiveDate),
+    DaysAgo(u32),
+}
+
+impl DateInput {
+    fn day(self, today: NaiveDate) -> NaiveDate {
+        match self {
+            Self::Day(day) => day,
+            Self::DaysAgo(days) => today
+                .checked_sub_days(chrono::Days::new(days.into()))
+                .unwrap_or(NaiveDate::MIN),
+        }
+    }
+
+    fn days_ago(self) -> Option<u32> {
+        match self {
+            Self::Day(_) => None,
+            Self::DaysAgo(days) => Some(days),
+        }
+    }
+}
+
+fn day_bound(
+    date: Option<DateInput>,
+    bound: fn(NaiveDate) -> Option<u64>,
+) -> Result<Option<u64>, String> {
+    match date {
+        Some(DateInput::Day(day)) => bound(day)
+            .map(Some)
+            .ok_or_else(|| "Dates before 1970 are not supported".to_string()),
+        Some(DateInput::DaysAgo(_)) | None => Ok(None),
+    }
+}
+
+fn parse_date(value: &str) -> Result<Option<DateInput>, String> {
+    let value = value.trim().to_lowercase();
+    let input = match value.as_str() {
+        "" => return Ok(None),
+        "today" => Some(DateInput::DaysAgo(0)),
+        "yesterday" => Some(DateInput::DaysAgo(1)),
+        _ => NaiveDate::parse_from_str(&value, "%Y-%m-%d")
+            .ok()
+            .map(DateInput::Day)
+            .or_else(|| parse_days_ago(&value).map(DateInput::DaysAgo)),
+    };
+    input
+        .map(Some)
+        .ok_or_else(|| "Enter a date such as 7 days, 2 weeks, today or 2026-01-31".to_string())
+}
+
+/// `7 days`, `last 2 weeks`, `3 months ago`. A month counts as 30 days and a
+/// year as 365.
+fn parse_days_ago(value: &str) -> Option<u32> {
+    let value = value
+        .strip_prefix("last ")
+        .or_else(|| value.strip_prefix("past "))
+        .unwrap_or(value);
+    let value = value.strip_suffix(" ago").unwrap_or(value).trim();
+    let split = value.find(|character: char| !character.is_ascii_digit());
+    let (count, unit) = value.split_at(split.unwrap_or(value.len()));
+    let count = match count {
+        "" => 1,
+        count => count.parse::<u32>().ok()?,
+    };
+    let days = match unit.trim() {
+        "d" | "day" | "days" => 1,
+        "w" | "week" | "weeks" => 7,
+        "month" | "months" => 30,
+        "y" | "year" | "years" => 365,
+        _ => return None,
+    };
+    count.checked_mul(days).filter(|days| *days <= MAX_DAYS_AGO)
+}
+
+fn date_text(bound: Option<u64>, days_ago: Option<u32>) -> String {
+    match days_ago {
+        Some(0) => return "today".to_string(),
+        Some(1) => return "yesterday".to_string(),
+        Some(days) => return format!("{days} days ago"),
+        None => {}
+    }
+    let Some(bound) = bound else {
         return String::new();
     };
-    chrono::DateTime::from_timestamp_millis(value)
-        .map(|date| date.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
-fn optional_date_millis(value: &str, end_of_day: bool) -> Result<Option<u64>, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map_err(|_| "Dates must use YYYY-MM-DD".to_string())?;
-    let start = date
-        .and_hms_milli_opt(0, 0, 0, 0)
-        .expect("midnight is a valid time")
-        .and_utc()
-        .timestamp_millis();
-    let millis = if end_of_day {
-        start.saturating_add(86_400_000 - 1)
-    } else {
-        start
+    let Some(date) = i64::try_from(bound)
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)
+    else {
+        return String::new();
     };
-    u64::try_from(millis)
-        .map(Some)
-        .map_err(|_| "Dates before 1970 are not supported".to_string())
+    // Dates saved before 0.0.3 are bounds of a UTC day. Keep showing the day
+    // that was typed, which can be a different one in local time.
+    let utc_day = [0, DAY_MILLIS - 1].contains(&(bound % DAY_MILLIS));
+    let day = if utc_day {
+        date.date_naive()
+    } else {
+        date.with_timezone(&Local).date_naive()
+    };
+    day.format("%Y-%m-%d").to_string()
 }
 
 #[cfg(test)]
@@ -499,7 +585,23 @@ mod tests {
         draft.size_min.clear();
         draft.size_max.clear();
         draft.modified_after = "tomorrow".to_string();
-        assert_eq!(draft.validate().unwrap_err(), "Dates must use YYYY-MM-DD");
+        assert_eq!(
+            draft.validate().unwrap_err(),
+            "Enter a date such as 7 days, 2 weeks, today or 2026-01-31"
+        );
+        draft.modified_after = "7 days".to_string();
+        draft.modified_before = "2 weeks".to_string();
+        assert_eq!(
+            draft.validate().unwrap_err(),
+            "Modified-after date cannot follow modified-before date"
+        );
+        draft.modified_before.clear();
+        draft.size_min = "ten".to_string();
+        assert_eq!(
+            draft.validate().unwrap_err(),
+            "Minimum size must be a size such as 500 KB or 1.5 GB"
+        );
+        draft.size_min.clear();
 
         draft.modified_after.clear();
         draft.tag = "Two\nLines".to_string();
@@ -520,6 +622,81 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sizes_accept_units_and_survive_reopening() {
+        for units in [SizeUnits::Decimal, SizeUnits::Binary] {
+            let base: u64 = if units == SizeUnits::Decimal {
+                1000
+            } else {
+                1024
+            };
+            assert_eq!(units.parse("4"), Some(4));
+            assert_eq!(units.parse(" 10 MB "), Some(10 * base * base));
+            assert_eq!(units.parse("500k"), Some(500 * base));
+            assert_eq!(units.parse("1.5gb"), Some(3 * base * base * base / 2));
+            for invalid in ["MB", "-1", "1.5", "1.2.3 MB", "10 parsecs", "99999999 TB"] {
+                assert_eq!(units.parse(invalid), None, "{invalid}");
+            }
+            for bytes in [0, 1, 999, base, base * base + 1, 20 * base * base, u64::MAX] {
+                assert_eq!(units.parse(&units.format_exact(bytes)), Some(bytes));
+            }
+        }
+    }
+
+    #[test]
+    fn relative_dates_stay_relative_and_fixed_dates_use_local_days() {
+        for (text, days) in [
+            ("today", 0),
+            ("Yesterday", 1),
+            ("7 days", 7),
+            ("last 2 weeks", 14),
+            ("3 months ago", 90),
+            ("last week", 7),
+            ("1y", 365),
+        ] {
+            assert_eq!(
+                parse_date(text),
+                Ok(Some(DateInput::DaysAgo(days))),
+                "{text}"
+            );
+        }
+        for invalid in ["soon", "days ago 7", "7", "200 years", "2026-02-30"] {
+            assert!(parse_date(invalid).is_err(), "{invalid}");
+        }
+
+        let mut draft = SmartFolderDraft::new(None, String::new(), SearchCriteria::default());
+        draft.modified_after = "2026-01-02".to_string();
+        draft.modified_before = "2026-02-03".to_string();
+        let criteria = draft.validate_filters().unwrap();
+        let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        assert_eq!(criteria.modified_after, local_day_start(day(1, 2)));
+        assert_eq!(criteria.modified_before, local_day_end(day(2, 3)));
+        let reopened = SmartFolderDraft::new(None, String::new(), criteria);
+        assert_eq!(reopened.modified_after, "2026-01-02");
+        assert_eq!(reopened.modified_before, "2026-02-03");
+
+        draft.modified_after = "last 7 days".to_string();
+        draft.modified_before.clear();
+        let criteria = draft.validate_filters().unwrap();
+        assert_eq!(criteria.modified_after, None);
+        assert_eq!(criteria.modified_after_days_ago, Some(7));
+        let reopened = SmartFolderDraft::new(None, String::new(), criteria);
+        assert_eq!(reopened.modified_after, "7 days ago");
+    }
+
+    #[test]
+    fn utc_dates_saved_by_older_versions_keep_the_day_that_was_typed() {
+        let start = 1_767_312_000_000; // 2026-01-02T00:00:00Z
+        let criteria = SearchCriteria {
+            modified_after: Some(start),
+            modified_before: Some(start + DAY_MILLIS - 1),
+            ..SearchCriteria::default()
+        };
+        let draft = SmartFolderDraft::new(None, String::new(), criteria);
+        assert_eq!(draft.modified_after, "2026-01-02");
+        assert_eq!(draft.modified_before, "2026-01-02");
     }
 
     #[test]

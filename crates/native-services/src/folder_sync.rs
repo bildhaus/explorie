@@ -3,12 +3,13 @@
 
 use crate::listing::{is_hidden_or_system, is_link_or_reparse_point};
 use crate::{ErrorCode, ServiceError, ServiceResult, mutations::is_macos_system_root_alias};
-use explorie_core::is_cloud_placeholder;
+use explorie_core::{SyncedCopy, is_cloud_placeholder};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type DigestBytes = [u8; 32];
@@ -44,6 +45,110 @@ pub struct FolderSyncPlan {
     pub destination: PathBuf,
     pub entries: Vec<FolderSyncEntry>,
     pub identical: usize,
+}
+
+/// One file a sync wrote.
+#[derive(Clone, Debug)]
+struct SyncedFile {
+    /// Its row in the plan.
+    index: usize,
+    copy: SyncedCopy,
+}
+
+/// What a sync changed, so it can be undone, and redone from the same plan.
+#[derive(Clone, Debug)]
+pub struct FolderSyncReceipt {
+    plan: Arc<FolderSyncPlan>,
+    files: Vec<SyncedFile>,
+    created_folders: Vec<PathBuf>,
+}
+
+impl FolderSyncReceipt {
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Whether every replaced file can be found in the Trash again.
+    pub fn undoable(&self) -> bool {
+        self.files.iter().all(|file| file.copy.undoable())
+    }
+
+    pub fn plan(&self) -> &Arc<FolderSyncPlan> {
+        &self.plan
+    }
+
+    /// The plan rows this sync wrote.
+    pub fn selected(&self) -> Vec<usize> {
+        self.files.iter().map(|file| file.index).collect()
+    }
+
+    pub fn first_target(&self) -> Option<PathBuf> {
+        self.files.first().map(|file| self.target(file))
+    }
+
+    /// Forget files that were already undone.
+    pub fn forget_first(&mut self, count: usize) {
+        self.files.drain(..count.min(self.files.len()));
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        let plan = self.plan.entries.iter().map(|entry| {
+            std::mem::size_of::<FolderSyncEntry>()
+                + entry.relative.as_os_str().len()
+                + entry.detail.len()
+        });
+        let files = self.files.iter().map(|file| file.copy.estimated_bytes());
+        plan.chain(files).sum()
+    }
+
+    fn target(&self, file: &SyncedFile) -> PathBuf {
+        let relative = &self.plan.entries[file.index].relative;
+        self.plan.destination.join(relative)
+    }
+
+    fn with_target<T>(
+        &self,
+        index: usize,
+        action: impl FnOnce(&SyncedCopy, &Path) -> io::Result<T>,
+    ) -> ServiceResult<T> {
+        let file = &self.files[index];
+        let relative = &self.plan.entries[file.index].relative;
+        check_parents(&self.plan.destination, relative, false)
+            .and_then(|()| action(&file.copy, &self.target(file)))
+            .map_err(|error| {
+                let mut error = ServiceError::from(error);
+                error.message = format!("{}: {}", relative.display(), error.message);
+                error
+            })
+    }
+
+    /// Check every file before undo moves the first one.
+    pub(crate) fn check_undo(&self) -> ServiceResult<()> {
+        (0..self.files.len()).try_for_each(|index| self.with_target(index, SyncedCopy::check))
+    }
+
+    pub(crate) fn undo_file(&self, index: usize) -> ServiceResult<()> {
+        self.with_target(index, SyncedCopy::undo)
+    }
+
+    /// Remove the folders this sync created, unless something else is in them.
+    pub(crate) fn remove_created_folders(&self) {
+        for folder in self.created_folders.iter().rev() {
+            let _ = fs::remove_dir(folder);
+        }
+    }
+}
+
+/// How far a sync got. Files before an error stay written and are in the
+/// receipt.
+#[derive(Clone, Debug)]
+pub struct FolderSyncOutcome {
+    pub receipt: FolderSyncReceipt,
+    pub error: Option<ServiceError>,
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
@@ -134,6 +239,16 @@ fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
 /// Check each parent before touching the next one. In particular, never use
 /// create_dir_all across a path that may now contain a link.
 fn check_parents(root: &Path, relative: &Path, create: bool) -> io::Result<()> {
+    walk_parents(root, relative, create.then_some(&mut Vec::new()))
+}
+
+/// [`check_parents`], creating missing folders and recording them in `created`
+/// when it is given.
+fn walk_parents(
+    root: &Path,
+    relative: &Path,
+    mut created: Option<&mut Vec<PathBuf>>,
+) -> io::Result<()> {
     check_root(root)?;
     let mut path = root.to_path_buf();
     let mut components = relative.components().peekable();
@@ -150,8 +265,13 @@ fn check_parents(root: &Path, relative: &Path, create: bool) -> io::Result<()> {
                 Some(metadata) if !metadata.is_dir() => {
                     return Err(unsupported("Parent is not a folder"));
                 }
-                None if create => fs::create_dir(&path)?,
-                _ => {}
+                None => {
+                    if let Some(created) = created.as_deref_mut() {
+                        fs::create_dir(&path)?;
+                        created.push(path.clone());
+                    }
+                }
+                Some(_) => {}
             }
         }
     }
@@ -320,7 +440,8 @@ fn apply_one(
     plan: &FolderSyncPlan,
     entry: &FolderSyncEntry,
     cancelled: &AtomicBool,
-) -> io::Result<()> {
+    created_folders: &mut Vec<PathBuf>,
+) -> io::Result<SyncedCopy> {
     check_cancelled(cancelled)?;
     let (source, destination) = roots(&plan.source, &plan.destination)?;
     let relative = &entry.relative;
@@ -333,7 +454,7 @@ fn apply_one(
     require_same(current, entry.destination_hash)?;
     check_cancelled(cancelled)?;
     check_parents(&source, relative, false)?;
-    check_parents(&destination, relative, true)?;
+    walk_parents(&destination, relative, Some(created_folders))?;
     explorie_core::copy_file_for_sync(
         &from,
         &to,
@@ -354,11 +475,16 @@ fn apply_one(
 /// Apply only the requested row indices. Stop on the first error and name the
 /// partial result, so a subsequent scan can review exactly what remains.
 pub fn apply_folder_sync(
-    plan: &FolderSyncPlan,
+    plan: &Arc<FolderSyncPlan>,
     selected: &[usize],
     cancelled: &AtomicBool,
     mut progress: impl FnMut(usize),
-) -> ServiceResult<usize> {
+) -> FolderSyncOutcome {
+    let mut receipt = FolderSyncReceipt {
+        plan: Arc::clone(plan),
+        files: Vec::new(),
+        created_folders: Vec::new(),
+    };
     let mut seen = HashSet::new();
     if selected.is_empty()
         || selected.iter().any(|&index| {
@@ -369,26 +495,39 @@ pub fn apply_folder_sync(
                     .is_some_and(|entry| entry.kind.selectable())
         })
     {
-        return Err(ServiceError::new(
+        let error = ServiceError::new(
             ErrorCode::InvalidInput,
             "Choose one or more available files",
-        ));
+        );
+        return FolderSyncOutcome {
+            receipt,
+            error: Some(error),
+        };
     }
     for (completed, &index) in selected.iter().enumerate() {
         let entry = &plan.entries[index];
-        if let Err(error) = apply_one(plan, entry, cancelled) {
-            let mut error = ServiceError::from(error);
-            error.message = format!(
-                "{completed} of {} completed. {}: {}",
-                selected.len(),
-                entry.relative.display(),
-                error.message
-            );
-            return Err(error);
+        match apply_one(plan, entry, cancelled, &mut receipt.created_folders) {
+            Ok(copy) => receipt.files.push(SyncedFile { index, copy }),
+            Err(error) => {
+                let mut error = ServiceError::from(error);
+                error.message = format!(
+                    "{completed} of {} completed. {}: {}",
+                    selected.len(),
+                    entry.relative.display(),
+                    error.message
+                );
+                return FolderSyncOutcome {
+                    receipt,
+                    error: Some(error),
+                };
+            }
         }
         progress(completed + 1);
     }
-    Ok(selected.len())
+    FolderSyncOutcome {
+        receipt,
+        error: None,
+    }
 }
 
 #[cfg(test)]
@@ -405,8 +544,78 @@ mod tests {
         (root, left, right)
     }
 
-    fn scan(left: &Path, right: &Path) -> FolderSyncPlan {
-        scan_folder_sync(left, right, &AtomicBool::new(false), |_| {}).unwrap()
+    fn scan(left: &Path, right: &Path) -> Arc<FolderSyncPlan> {
+        Arc::new(scan_folder_sync(left, right, &AtomicBool::new(false), |_| {}).unwrap())
+    }
+
+    fn apply(
+        plan: &Arc<FolderSyncPlan>,
+        selected: &[usize],
+        cancelled: &AtomicBool,
+    ) -> ServiceResult<usize> {
+        let outcome = apply_folder_sync(plan, selected, cancelled, |_| {});
+        outcome.error.map_or(Ok(outcome.receipt.len()), Err)
+    }
+
+    #[test]
+    fn undo_checks_every_file_before_it_moves_any() {
+        let (_root, left, right) = fixture();
+        fs::create_dir_all(left.join("a/b")).unwrap();
+        fs::write(left.join("a/b/one"), "1").unwrap();
+        fs::write(left.join("two"), "2").unwrap();
+        let plan = scan(&left, &right);
+        let outcome = apply_folder_sync(&plan, &[0, 1], &AtomicBool::new(false), |_| {});
+        assert!(outcome.error.is_none());
+        let receipt = outcome.receipt;
+        assert_eq!(receipt.selected(), [0, 1]);
+        assert!(receipt.undoable());
+        let destination = fs::canonicalize(&right).unwrap();
+        assert_eq!(
+            receipt.created_folders,
+            [destination.join("a"), destination.join("a/b")]
+        );
+        receipt.check_undo().unwrap();
+
+        fs::write(right.join("two"), "edited").unwrap();
+        let error = receipt.check_undo().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.starts_with("two: "), "{error}");
+        assert!(right.join("a/b/one").exists());
+
+        // Created folders go only when nothing is left in them.
+        receipt.remove_created_folders();
+        assert!(right.join("a/b/one").exists());
+        fs::remove_file(right.join("a/b/one")).unwrap();
+        receipt.remove_created_folders();
+        assert!(!right.join("a").exists());
+    }
+
+    /// Uses the real Trash, and removes what it put there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "moves files through the user's Trash"]
+    fn sync_undo_and_redo_round_trip_through_the_system_trash() {
+        let (_root, left, right) = fixture();
+        let name = format!("explorie-sync-undo-{}.txt", uuid::Uuid::new_v4());
+        fs::write(left.join(&name), "new").unwrap();
+        fs::write(right.join(&name), "previous").unwrap();
+        let plan = scan(&left, &right);
+        for _ in 0..2 {
+            let outcome = apply_folder_sync(&plan, &[0], &AtomicBool::new(false), |_| {});
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert!(outcome.receipt.undoable());
+            assert_eq!(fs::read(right.join(&name)).unwrap(), b"new");
+            outcome.receipt.check_undo().unwrap();
+            outcome.receipt.undo_file(0).unwrap();
+            assert_eq!(fs::read(right.join(&name)).unwrap(), b"previous");
+        }
+        let trash = dirs::home_dir().unwrap().join(".Trash");
+        let stem = name.trim_end_matches(".txt");
+        for entry in fs::read_dir(trash).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(stem) {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -442,13 +651,10 @@ mod tests {
         let selected = row("a/b/report");
         let cancelled = AtomicBool::new(false);
         for invalid in [row("only"), row("conflict"), selected, usize::MAX] {
-            assert!(apply_folder_sync(&plan, &[selected, invalid], &cancelled, |_| {}).is_err());
+            assert!(apply(&plan, &[selected, invalid], &cancelled).is_err());
             assert!(!right.join("a").exists());
         }
-        assert_eq!(
-            apply_folder_sync(&plan, &[selected], &cancelled, |_| {}).unwrap(),
-            1
-        );
+        assert_eq!(apply(&plan, &[selected], &cancelled).unwrap(), 1);
         assert_eq!(fs::read(right.join("a/b/report")).unwrap(), b"copy");
         assert_eq!(fs::read(right.join("changed")).unwrap(), b"def");
         assert_eq!(fs::read(right.join("only")).unwrap(), b"keep");
@@ -464,14 +670,14 @@ mod tests {
         fs::write(&source, "new").unwrap();
         let absent = scan(&left, &right);
         fs::write(&target, "old").unwrap();
-        assert!(apply_folder_sync(&absent, &[0], &cancelled, |_| {}).is_err());
+        assert!(apply(&absent, &[0], &cancelled).is_err());
         let existing = scan(&left, &right);
         fs::write(&target, "odd").unwrap();
-        assert!(apply_folder_sync(&existing, &[0], &cancelled, |_| {}).is_err());
+        assert!(apply(&existing, &[0], &cancelled).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"odd");
         fs::remove_file(&target).unwrap();
         fs::write(&source, "now").unwrap();
-        assert!(apply_folder_sync(&absent, &[0], &cancelled, |_| {}).is_err());
+        assert!(apply(&absent, &[0], &cancelled).is_err());
         assert!(!target.exists());
     }
 
@@ -490,10 +696,12 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Cancelled);
         cancelled.store(false, Ordering::Release);
         let plan = scan(&left, &right);
-        let err = apply_folder_sync(&plan, &[0, 1], &cancelled, |_| {
+        let outcome = apply_folder_sync(&plan, &[0, 1], &cancelled, |_| {
             cancelled.store(true, Ordering::Release)
-        })
-        .unwrap_err();
+        });
+        // The finished file can still be undone.
+        assert_eq!(outcome.receipt.selected(), [0]);
+        let err = outcome.error.unwrap();
         assert_eq!(err.code, ErrorCode::Cancelled);
         assert!(err.message.contains("1 of 2"));
         assert!(right.join("first").exists());
@@ -513,7 +721,7 @@ mod tests {
         let plan = scan(&left, &right);
         assert_eq!(plan.entries[1].kind, FolderSyncKind::Skipped);
         symlink(&outside, right.join("dir")).unwrap();
-        assert!(apply_folder_sync(&plan, &[0], &AtomicBool::new(false), |_| {}).is_err());
+        assert!(apply(&plan, &[0], &AtomicBool::new(false)).is_err());
         assert!(!outside.join("a").exists());
         assert!(
             scan_folder_sync(&left.join("link"), &right, &AtomicBool::new(false), |_| {}).is_err()
