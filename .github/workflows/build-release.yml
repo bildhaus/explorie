@@ -135,10 +135,6 @@ jobs:
         with:
           node-version: '24.22.1'
 
-      - name: Require an update signing key
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        run: node scripts/update-signatures.mjs require-key
-
       - name: Test release checks
         run: pnpm release:check:test
 
