@@ -338,6 +338,79 @@ impl SearchFixture {
     }
 }
 
+#[gpui::test]
+fn groups_follow_the_sort_and_are_never_selected(cx: &mut TestAppContext) {
+    let fixture = SearchFixture::new();
+    let (view, window) = fixture.open(cx);
+    let click = |window: &mut VisualTestContext, selector: &'static str| {
+        let target = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        window.simulate_click(target.center(), Modifiers::default());
+        window.run_until_parked();
+    };
+    let labels = |view: &DirectoryWindow| {
+        view.list_groups(&view.browser)
+            .iter()
+            .map(|group| format!("{} {}", group.label, group.entries.len()))
+            .collect::<Vec<_>>()
+    };
+    assert!(window.debug_bounds("list-group-0").is_none());
+    let order = view.update(window, |view, _| visible_names(view));
+
+    click(window, "sort");
+    click(window, "toolbar-group-items");
+    view.update(window, |view, _| {
+        assert_eq!(labels(view), ["Folders 2", "Files 3"]);
+        assert_eq!(visible_names(view), order);
+    });
+    let heading = window.debug_bounds("list-group-1").unwrap();
+    let last_folder = window.debug_bounds("entry-1-name").unwrap();
+    let first_file = window.debug_bounds("entry-2-name").unwrap();
+    assert!(last_folder.bottom() <= heading.top() && heading.bottom() <= first_file.top());
+
+    // The keyboard steps over headings, and clicking one selects nothing.
+    for _ in 0..3 {
+        window.simulate_keystrokes("down");
+    }
+    view.update(window, |view, _| {
+        let selected = view.effective_selected_paths();
+        assert_eq!(selected, [view.browser.visible_entries()[2].path.clone()]);
+    });
+    // Rows under a heading still open and select the file they show.
+    click(window, "entry-3-name");
+    view.update(window, |view, _| {
+        let selected = view.effective_selected_paths();
+        assert_eq!(selected, [view.browser.visible_entries()[3].path.clone()]);
+        let rows = view.marquee_paths(MarqueeLayout::List { row_height: 1.0 });
+        assert_eq!(rows.len(), 7);
+        assert!(rows[0].is_none() && rows[3].is_none());
+        assert_eq!(
+            rows[4].as_ref(),
+            Some(&view.browser.visible_entries()[2].path)
+        );
+    });
+
+    view.update(window, |view, cx| view.set_sort(SortKey::Kind, cx));
+    view.update(window, |view, _| {
+        assert_eq!(labels(view), ["Folders 2", "MD 1", "TXT 2"]);
+    });
+    view.update(window, |view, cx| view.set_sort(SortKey::Modified, cx));
+    view.update(window, |view, _| {
+        assert_eq!(labels(view), ["Folders 2", "Today 3"]);
+        // Only List view has headings.
+        view.browser.set_view_mode(ViewMode::Grid);
+        assert!(labels(view).is_empty());
+        view.browser.set_view_mode(ViewMode::List);
+    });
+    view.update(window, |view, cx| {
+        view.run_command(CommandId::ToggleGroups, cx)
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("list-group-0").is_none());
+    fixture.remove();
+}
+
 fn focus_list(view: &Entity<DirectoryWindow>, window: &mut VisualTestContext) {
     let focus = view.update(window, |view, _| view.focus_handle.clone());
     window.update(|window, cx| window.focus(&focus, cx));
@@ -559,6 +632,7 @@ fn search_filters_apply_without_a_name_and_save_the_selected_scope(cx: &mut Test
     assert!(window.debug_bounds("smart-folder-field-name").is_none());
     assert!(window.debug_bounds("smart-folder-field-tag").is_some());
     click(window, "smart-folder-type");
+    assert!(window.debug_bounds("smart-folder-field-content").is_some());
     click(window, "smart-folder-field-extensions");
     type_text(window, "txt");
     click(window, "smart-folder-field-custom");

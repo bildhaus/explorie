@@ -10,7 +10,11 @@ pub struct TrashedItem {
     #[cfg(target_os = "macos")]
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
-    recycled: trash::TrashItem,
+    recycled: Option<trash::TrashItem>,
+    /// Where a displaced file was when it was recycled: a uniquely named
+    /// folder that is gone by now. Looked up in the Recycle Bin on restore.
+    #[cfg(windows)]
+    displaced_at: Option<PathBuf>,
 }
 
 impl TrashedItem {
@@ -23,7 +27,7 @@ impl TrashedItem {
         #[cfg(target_os = "macos")]
         let bytes = bytes + self.location.as_os_str().len();
         #[cfg(windows)]
-        let bytes = bytes + self.recycled.id.len() + self.original.as_os_str().len();
+        let bytes = bytes + 2 * self.original.as_os_str().len() + 64;
         bytes
     }
 
@@ -52,32 +56,107 @@ impl TrashedItem {
         {
             // The shell's restore checks for collisions before moving. Use a
             // fresh sibling name so the final publish is always no-replace.
-            if !paths_equal(
-                &canonical_location(&self.recycled.original_path())?,
-                &self.original,
-            ) {
-                return Err(io::Error::other("Original folder now points elsewhere"));
-            }
-            let mut item = self.recycled.clone();
+            let (mut item, holder) = match (&self.recycled, &self.displaced_at) {
+                (Some(item), _) => {
+                    if !paths_equal(&canonical_location(&item.original_path())?, &self.original) {
+                        return Err(io::Error::other("Original folder now points elsewhere"));
+                    }
+                    (item.clone(), None)
+                }
+                (None, Some(displaced_at)) => {
+                    let item = find_displaced(displaced_at)?;
+                    // The shell restores into the folder the item came from.
+                    let holder = displaced_at.parent().map(Path::to_path_buf);
+                    if let Some(holder) = &holder {
+                        fs::create_dir(holder)?;
+                    }
+                    (item, holder)
+                }
+                (None, None) => {
+                    return Err(io::Error::other("Restore from the Recycle Bin"));
+                }
+            };
             item.name = format!(".explorie-restore-{}", Uuid::new_v4()).into();
             let staged = item.original_path();
-            trash::os_limited::restore_all([item]).map_err(io::Error::other)?;
-            rename_noreplace(&staged, &self.original).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "Could not restore {} from {}: {error}",
-                        self.original.display(),
-                        staged.display()
-                    ),
-                )
-            })
+            let restored = trash::os_limited::restore_all([item])
+                .map_err(io::Error::other)
+                .and_then(|()| {
+                    rename_noreplace(&staged, &self.original).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "Could not restore {} from {}: {error}",
+                                self.original.display(),
+                                staged.display()
+                            ),
+                        )
+                    })
+                });
+            if let Some(holder) = holder {
+                let _ = fs::remove_dir(holder);
+            }
+            restored
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Restore from the system Trash",
         ))
+    }
+}
+
+/// Find a displaced file by its unique holder folder and name. Compare only
+/// those: the Recycle Bin may spell the rest of the path differently.
+#[cfg(windows)]
+fn find_displaced(displaced_at: &Path) -> io::Result<trash::TrashItem> {
+    let key = |path: &Path| {
+        Some((
+            path.parent()?.file_name()?.to_os_string(),
+            path.file_name()?.to_os_string(),
+        ))
+    };
+    let wanted = key(displaced_at);
+    trash::os_limited::list()
+        .map_err(io::Error::other)?
+        .into_iter()
+        .find(|item| wanted.is_some() && key(&item.original_path()) == wanted)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "The previous version is no longer in the Recycle Bin",
+            )
+        })
+}
+
+/// Trash the file folder sync displaced from `target`, which is waiting at
+/// `backup`. The receipt restores it to `target`; `None` when the system Trash
+/// can't say where the file went.
+pub(super) fn move_displaced(backup: &Path, target: &Path) -> io::Result<Option<TrashedItem>> {
+    let paths = [backup.to_path_buf()];
+    #[cfg(target_os = "macos")]
+    {
+        let mut receipts = Vec::new();
+        move_tracked(&paths, &paths, &mut receipts, TrashPurpose::ReplacedItem)?;
+        let receipt = receipts.pop().zip(canonical_location(target).ok());
+        Ok(receipt.map(|(receipt, original)| TrashedItem {
+            original,
+            ..receipt
+        }))
+    }
+    #[cfg(windows)]
+    {
+        move_to_trash(&paths, TrashPurpose::ReplacedItem)?;
+        Ok(canonical_location(target).ok().map(|original| TrashedItem {
+            original,
+            recycled: None,
+            displaced_at: Some(backup.to_path_buf()),
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = target;
+        move_to_trash(&paths, TrashPurpose::ReplacedItem)?;
+        Ok(None)
     }
 }
 
@@ -92,13 +171,24 @@ fn identity(metadata: &fs::Metadata) -> (u64, u64, i64, i64) {
     )
 }
 
-/// Follow the exact vnode through Finder's move, including name collisions
-/// and external volumes. Keep Finder's Put Back metadata and batch behavior.
+/// Keep Finder's Put Back metadata and batch behavior.
 #[cfg(target_os = "macos")]
 pub(super) fn move_batch(
     paths: &[PathBuf],
     originals: &[PathBuf],
     receipts: &mut Vec<TrashedItem>,
+) -> io::Result<()> {
+    move_tracked(paths, originals, receipts, TrashPurpose::UserRequest)
+}
+
+/// Follow the exact vnode through the system's move, including name
+/// collisions and external volumes.
+#[cfg(target_os = "macos")]
+fn move_tracked(
+    paths: &[PathBuf],
+    originals: &[PathBuf],
+    receipts: &mut Vec<TrashedItem>,
+    purpose: TrashPurpose,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
@@ -112,7 +202,7 @@ pub(super) fn move_batch(
                 .open(path)
         })
         .collect();
-    let result = move_to_trash(paths, TrashPurpose::UserRequest);
+    let result = move_to_trash(paths, purpose);
     for (original, handle) in originals.iter().zip(handles) {
         let Ok(handle) = handle else { continue };
         let mut buffer = vec![0_u8; libc::PATH_MAX as usize];
@@ -169,7 +259,8 @@ pub(super) fn move_batch(
             {
                 receipts.push(TrashedItem {
                     original: original.clone(),
-                    recycled: recycled.clone(),
+                    recycled: Some(recycled.clone()),
+                    displaced_at: None,
                 });
             }
         }

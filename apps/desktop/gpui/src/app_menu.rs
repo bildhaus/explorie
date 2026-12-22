@@ -48,6 +48,7 @@ pub(crate) struct MenuState {
     pub(crate) show_hidden: bool,
     pub(crate) show_preview: bool,
     pub(crate) show_status: bool,
+    pub(crate) group_items: bool,
     pub(crate) show_sidebar: bool,
     pub(crate) favorite: bool,
     pub(crate) multiple_tabs: bool,
@@ -180,6 +181,9 @@ pub(crate) fn app_menus(state: &MenuState) -> Vec<Menu> {
                 CommandId::ColumnView,
                 Box::new(ShowColumnView),
             ),
+            MenuItem::separator(),
+            MenuItem::action("Use Groups in List", RunCommand(CommandId::ToggleGroups))
+                .checked(state.group_items),
             MenuItem::separator(),
             item(
                 &show_hide(state.show_hidden, "Hidden Files"),

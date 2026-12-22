@@ -1513,7 +1513,15 @@ impl DirectoryWindow {
                     .border_color(self.palette.border)
                     .text_xs()
                     .text_color(self.palette.muted)
-                    .child("Profiles contain no provider credentials. rclone remains the credential authority."),
+                    .child("Profiles contain no provider credentials. rclone remains the credential authority.")
+                    // rclone's local NFS server has no authentication.
+                    .when(cfg!(target_os = "macos"), |footer| {
+                        footer.child(
+                            div()
+                                .debug_selector(|| "remote-drive-access-notice".to_string())
+                                .child("While a drive is connected, other apps and accounts on this Mac may be able to read and change its files. Disconnect drives you aren’t using."),
+                        )
+                    }),
             )
             .into_any_element()
     }

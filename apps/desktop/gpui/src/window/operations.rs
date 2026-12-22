@@ -1098,10 +1098,13 @@ impl DirectoryWindow {
                         view.status_message = Some(format!("Redid {description}"));
                     }
                     Err(error) => {
-                        let trash = matches!(record.action, UndoAction::Trash { .. });
+                        let partial = matches!(
+                            record.action,
+                            UndoAction::Trash { .. } | UndoAction::Sync { .. }
+                        );
                         view.undo_ledger.finish_redo(record, false);
-                        if trash {
-                            // Native Trash can fail after part of a selection moved.
+                        if partial {
+                            // Both can fail after part of the selection moved.
                             view.undo_ledger.clear();
                             view.refresh(cx);
                         }

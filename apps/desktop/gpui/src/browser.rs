@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
+use crate::list_groups::{EntryGroup, group_entries};
 use explorie_core::FileEntry;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use serde_json::Value;
@@ -203,6 +204,7 @@ pub struct BrowserState {
     narrowable_query: Option<String>,
     custom_columns: OnceLock<Vec<String>>,
     names: OnceLock<HashMap<std::ffi::OsString, usize>>,
+    groups: OnceLock<Vec<EntryGroup>>,
     selected_index: OnceLock<Option<usize>>,
     selected: Arc<BTreeSet<PathBuf>>,
     selection_cursor: Option<PathBuf>,
@@ -239,6 +241,7 @@ impl BrowserState {
             narrowable_query: None,
             custom_columns: OnceLock::new(),
             names: OnceLock::new(),
+            groups: OnceLock::new(),
             selected_index: OnceLock::new(),
             selected: Arc::default(),
             selection_cursor: None,
@@ -701,6 +704,22 @@ impl BrowserState {
         self.narrowable_query = None;
         self.custom_columns = OnceLock::new();
         self.names = OnceLock::new();
+        // Headings need sorted rows, which come with the final result.
+        self.groups = OnceLock::from(Vec::new());
+    }
+
+    /// Headings for the visible entries in List view, following the sort.
+    pub(crate) fn list_groups(&self) -> &[EntryGroup] {
+        if self.view_mode() != ViewMode::List {
+            return &[];
+        }
+        self.groups.get_or_init(|| {
+            group_entries(
+                self.visible_entries.iter().map(Arc::as_ref),
+                &self.sort_key,
+                chrono::Local::now().date_naive(),
+            )
+        })
     }
 
     /// Patch the listing with freshly read entries (`None` for a path that no
@@ -973,6 +992,7 @@ impl BrowserState {
         self.narrowable_query = None;
         self.custom_columns = OnceLock::new();
         self.names = OnceLock::new();
+        self.groups = OnceLock::new();
         self.clear_selection();
     }
 
@@ -1050,6 +1070,7 @@ impl BrowserState {
     /// (always a subset of the visible entries) needs no reconciling.
     fn resort_visible_entries(&mut self) {
         self.filter_sorted_order();
+        self.groups = OnceLock::new();
         self.selected_index = OnceLock::new();
     }
 
@@ -1094,6 +1115,7 @@ impl BrowserState {
     fn visible_entries_changed(&mut self) {
         self.custom_columns = OnceLock::new();
         self.names = OnceLock::new();
+        self.groups = OnceLock::new();
         self.selected_index = OnceLock::new();
 
         // Walk the listing once instead of scanning it for every selected

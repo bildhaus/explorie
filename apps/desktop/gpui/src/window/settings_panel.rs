@@ -1059,6 +1059,12 @@ impl DirectoryWindow {
         self.finish_settings_change(format!("Status bar: {state}"), cx);
     }
 
+    pub(crate) fn toggle_groups(&mut self, cx: &mut Context<Self>) {
+        self.settings.view.group_items = !self.settings.view.group_items;
+        let state = on_off(self.settings.view.group_items);
+        self.finish_settings_change(format!("Groups in list view: {state}"), cx);
+    }
+
     pub(crate) fn toggle_preview_panel(&mut self, cx: &mut Context<Self>) {
         self.settings.view.show_preview_panel = !self.settings.view.show_preview_panel;
         if self.settings.view.show_preview_panel {

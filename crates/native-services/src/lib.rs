@@ -74,7 +74,7 @@ pub use remote_drives::{
 pub use rich_preview::{RichBlock, RichBlockKind, RichPreview, RichSpan, RichSpanStyle};
 pub use search::{
     CombineMode, SearchCriteria, SearchIndexHealth, SearchProgressEvent, SearchResult,
-    SearchService, SearchSource, SearchType,
+    SearchService, SearchSource, SearchType, local_day_end, local_day_start,
 };
 pub use updater::{DownloadedUpdate, UpdateInfo, UpdateService};
 pub use video::{VideoBackend, VideoFrame, VideoPlayback, VideoService, VideoStatus};

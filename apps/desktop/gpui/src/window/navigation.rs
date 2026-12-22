@@ -519,10 +519,10 @@ impl DirectoryWindow {
 
     pub(crate) fn reveal_selected(&self, entry_index: usize) {
         match self.browser.view_mode() {
-            ViewMode::List => self
-                .listing
-                .scroll_handle
-                .scroll_to_item(entry_index, ScrollStrategy::Center),
+            ViewMode::List => self.listing.scroll_handle.scroll_to_item(
+                entry_row(self.list_groups(&self.browser), entry_index),
+                ScrollStrategy::Center,
+            ),
             ViewMode::Grid => self.listing.scroll_handle.scroll_to_item(
                 entry_index / self.layout.grid_columns.max(1),
                 ScrollStrategy::Center,

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{Days, Local, NaiveDate, TimeZone};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +69,44 @@ pub struct SearchCriteria {
     /// Exact .explorie.json field name and a case-insensitive value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_field: Option<(String, String)>,
+    /// Modified on or after the local day this many days ago. Resolved each
+    /// time the search runs, so a saved search keeps moving forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_after_days_ago: Option<u32>,
+    /// Modified on or before the local day this many days ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_before_days_ago: Option<u32>,
+}
+
+impl SearchCriteria {
+    /// Turn dates relative to today into the exact bounds the engines compare.
+    fn resolve_relative_dates(&mut self, today: NaiveDate) {
+        let day = |days: u32| today.checked_sub_days(Days::new(days.into()));
+        if let Some(days) = self.modified_after_days_ago.take() {
+            self.modified_after = day(days).and_then(local_day_start);
+        }
+        if let Some(days) = self.modified_before_days_ago.take() {
+            // An unrepresentable day is before every file, not "no limit".
+            self.modified_before = Some(day(days).and_then(local_day_end).unwrap_or(0));
+        }
+    }
+}
+
+/// The first millisecond of `day` in the local time zone; `None` before 1970.
+pub fn local_day_start(day: NaiveDate) -> Option<u64> {
+    // Where a clock change skips midnight, the day starts at the next hour.
+    (0..24)
+        .find_map(|hour| {
+            let start = day.and_hms_opt(hour, 0, 0)?;
+            let start = Local.from_local_datetime(&start).earliest()?;
+            Some(start.timestamp_millis())
+        })
+        .and_then(|millis| u64::try_from(millis).ok())
+}
+
+/// The last millisecond of `day` in the local time zone; `None` before 1970.
+pub fn local_day_end(day: NaiveDate) -> Option<u64> {
+    local_day_start(day.succ_opt()?)?.checked_sub(1)
 }
 
 impl Default for SearchCriteria {
@@ -88,6 +127,8 @@ impl Default for SearchCriteria {
             exclude_pattern: None,
             tag: None,
             custom_field: None,
+            modified_after_days_ago: None,
+            modified_before_days_ago: None,
         }
     }
 }
@@ -473,12 +514,13 @@ impl Matches {
 
 fn search(
     index: &Mutex<SearchIndex>,
-    criteria: SearchCriteria,
+    mut criteria: SearchCriteria,
     generation: &AtomicU64,
     ticket: u64,
     progress: Option<&SearchProgress<'_>>,
     engine: &SearchEngine,
 ) -> ServiceResult<SearchResult> {
+    criteria.resolve_relative_dates(Local::now().date_naive());
     let paths: Vec<_> = criteria
         .search_paths
         .iter()
@@ -1316,6 +1358,42 @@ mod tests {
 
     fn service(root: &Path) -> SearchService {
         SearchService::new(ServiceContext::new(ResourcePaths::test(root)))
+    }
+
+    #[test]
+    fn relative_dates_resolve_to_local_days_when_the_search_runs() {
+        let resolve = |after, before, today| {
+            let mut criteria = SearchCriteria {
+                modified_after_days_ago: after,
+                modified_before_days_ago: before,
+                ..SearchCriteria::default()
+            };
+            criteria.resolve_relative_dates(today);
+            (criteria.modified_after, criteria.modified_before)
+        };
+        let day = |day| NaiveDate::from_ymd_opt(2026, 3, day).unwrap();
+        // The same saved search moves forward with the date.
+        assert_eq!(
+            resolve(Some(7), None, day(10)),
+            (local_day_start(day(3)), None)
+        );
+        assert_eq!(
+            resolve(Some(7), None, day(11)),
+            (local_day_start(day(4)), None)
+        );
+        assert_eq!(
+            resolve(None, Some(2), day(10)),
+            (None, local_day_end(day(8)))
+        );
+        assert_eq!(resolve(None, Some(u32::MAX), day(10)), (None, Some(0)));
+        assert_eq!(
+            local_day_end(day(3)),
+            local_day_start(day(4)).map(|next| next - 1)
+        );
+
+        // Older versions can still read searches without relative dates.
+        let json = serde_json::to_string(&SearchCriteria::default()).unwrap();
+        assert!(!json.contains("DaysAgo"));
     }
 
     #[test]

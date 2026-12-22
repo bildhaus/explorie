@@ -14,6 +14,7 @@ pub(crate) enum CommandId {
     ToggleHidden,
     TogglePreview,
     ToggleStatus,
+    ToggleGroups,
     NewWindow,
     MoveTabToNewWindow,
     ToggleSplit,
@@ -76,6 +77,7 @@ impl CommandId {
             Self::ToggleHidden => "view-toggle-hidden",
             Self::TogglePreview => "view-toggle-preview",
             Self::ToggleStatus => "view-toggle-status",
+            Self::ToggleGroups => "view-toggle-groups",
             Self::NewWindow => "window-new",
             Self::MoveTabToNewWindow => "window-move-tab",
             Self::ToggleSplit => "view-split",
@@ -168,6 +170,7 @@ pub(crate) struct CommandContext {
     pub(crate) show_hidden: bool,
     pub(crate) show_preview: bool,
     pub(crate) show_status: bool,
+    pub(crate) group_items: bool,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) favorite: bool,
 }
@@ -255,6 +258,15 @@ pub(crate) fn all_commands(context: CommandContext) -> Vec<CommandSpec> {
                 "Hide status bar"
             } else {
                 "Show status bar"
+            },
+            View,
+        ),
+        command(
+            ToggleGroups,
+            if context.group_items {
+                "Stop grouping items in list view"
+            } else {
+                "Group items in list view"
             },
             View,
         ),

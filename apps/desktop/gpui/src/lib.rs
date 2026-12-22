@@ -74,6 +74,7 @@ mod image_memory;
 mod interaction;
 #[cfg(test)]
 mod layout_tests;
+mod list_groups;
 mod media_player;
 #[cfg(test)]
 mod media_player_tests;
@@ -114,6 +115,7 @@ use error_reports::ErrorReportLog;
 use file_clipboard::{FileClipboard, SystemClipboard};
 use image_memory::{ImageMemory, with_image_cache};
 use interaction::*;
+use list_groups::{EntryGroup, ListRow, entry_row, list_row};
 use media_player::{MediaEvent, MediaPlayer};
 use native_text_input::{NativeTextInput, NativeTextInputAppearance, NativeTextInputEvent};
 use operation::{

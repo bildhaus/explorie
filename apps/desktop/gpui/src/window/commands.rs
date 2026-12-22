@@ -35,6 +35,7 @@ impl DirectoryWindow {
             show_hidden: self.browser.show_hidden(),
             show_preview: self.settings.view.show_preview_panel,
             show_status: self.settings.view.show_status_bar,
+            group_items: self.settings.view.group_items,
             sidebar_collapsed: self.layout.sidebar_collapsed,
             favorite: self.browser.is_favorite(self.browser.path()),
         }
@@ -48,6 +49,7 @@ impl DirectoryWindow {
             show_hidden: self.browser.show_hidden(),
             show_preview: self.settings.view.show_preview_panel,
             show_status: self.settings.view.show_status_bar,
+            group_items: self.settings.view.group_items,
             show_sidebar: !self.layout.sidebar_collapsed,
             favorite: self.browser.is_favorite(self.browser.path()),
             multiple_tabs: self.browser.tabs().len() > 1,
@@ -356,6 +358,7 @@ impl DirectoryWindow {
             CommandId::ToggleHidden => self.toggle_hidden(cx),
             CommandId::TogglePreview => self.toggle_preview_panel(cx),
             CommandId::ToggleStatus => self.toggle_status_bar(cx),
+            CommandId::ToggleGroups => self.toggle_groups(cx),
             CommandId::NewWindow => self.open_new_window(false, cx),
             CommandId::MoveTabToNewWindow => self.open_new_window(true, cx),
             CommandId::ToggleSplit => self.toggle_split(cx),

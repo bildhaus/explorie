@@ -2190,6 +2190,7 @@ dependencies = [
  "arrow-ipc",
  "asset-importer",
  "cc",
+ "chrono",
  "dirs 7.0.0",
  "explorie-core",
  "explorie-plugin-protocol",

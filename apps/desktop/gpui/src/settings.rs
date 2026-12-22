@@ -141,6 +141,9 @@ pub struct ViewSettings {
     pub show_status_bar: bool,
     pub sort_key: SortKey,
     pub sort_direction: SortDirection,
+    /// Show headings that follow the sort in List view.
+    #[serde(default)]
+    pub group_items: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_preview_panel_width")]
@@ -159,6 +162,7 @@ impl Default for ViewSettings {
             show_status_bar: true,
             sort_key: SortKey::Name,
             sort_direction: SortDirection::Ascending,
+            group_items: false,
             sidebar_width: default_sidebar_width(),
             preview_panel_width: default_preview_panel_width(),
         }
