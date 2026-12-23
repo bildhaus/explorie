@@ -1172,8 +1172,10 @@ fn render_pdf_page(path: &Path, page_index: usize, cache: &Path) -> ServiceResul
         page_count,
         pixel_width,
         pixel_height,
-        display_width: ((pixel_width as f32) / PDF_RENDER_SCALE).round() as u32,
-        display_height: ((pixel_height as f32) / PDF_RENDER_SCALE).round() as u32,
+        // karet-pdf renders very large pages at a reduced scale, so the display
+        // size comes from the page itself rather than the rendered pixels.
+        display_width: (page_width.round() as u32).max(1),
+        display_height: (page_height.round() as u32).max(1),
     })
 }
 
@@ -3322,6 +3324,23 @@ mod tests {
         let changed = service.pdf_page(path, 0).wait().unwrap();
         assert_eq!(changed.page_count, 1);
         assert_ne!(changed.image_path, first.image_path);
+    }
+
+    #[test]
+    fn large_pdf_pages_keep_their_display_size_when_rendered_smaller() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("poster.pdf");
+        fs::write(&path, minimal_pdf_with_dimensions(1, 5_000, 4_000)).unwrap();
+        let service = PreviewService::new(ServiceContext::new(ResourcePaths::test(temp.path())));
+
+        // The second request reads the cached image and must agree with the first.
+        for _ in 0..2 {
+            let page = service.pdf_page(path.clone(), 0).wait().unwrap();
+            assert_eq!((page.display_width, page.display_height), (5_000, 4_000));
+            assert!(page.pixel_width < 7_500, "the renderer caps large pages");
+            let aspect = f64::from(page.pixel_width) / f64::from(page.pixel_height);
+            assert!((aspect - 1.25).abs() < 0.001, "aspect ratio {aspect}");
+        }
     }
 
     #[test]
