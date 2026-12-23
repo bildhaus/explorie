@@ -761,6 +761,188 @@ mod tests {
         assert_ne!(first.frame.rgba, rotated.frame.rgba);
     }
 
+    /// A tetrahedron: four corners, four outward-facing triangles.
+    const CORNERS: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    const FACES: [[u16; 3]; 4] = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+
+    fn stl_model() -> String {
+        let mut model = "solid tetra\n".to_string();
+        for face in FACES {
+            model.push_str("facet normal 0 0 0\nouter loop\n");
+            for [x, y, z] in face.map(|corner| CORNERS[usize::from(corner)]) {
+                model.push_str(&format!("vertex {x} {y} {z}\n"));
+            }
+            model.push_str("endloop\nendfacet\n");
+        }
+        model + "endsolid tetra\n"
+    }
+
+    fn ply_model() -> String {
+        let mut model = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\n\
+             property float y\nproperty float z\nelement face 4\n\
+             property list uchar int vertex_indices\nend_header\n"
+            .to_string();
+        for [x, y, z] in CORNERS {
+            model.push_str(&format!("{x} {y} {z}\n"));
+        }
+        for [a, b, c] in FACES {
+            model.push_str(&format!("3 {a} {b} {c}\n"));
+        }
+        model
+    }
+
+    fn fbx_model() -> String {
+        let vertices = comma_separated(&CORNERS.concat());
+        // FBX marks the last corner of a polygon by storing its complement.
+        let indices = FACES.map(|[a, b, c]| [i32::from(a), i32::from(b), !i32::from(c)]);
+        let indices = comma_separated(&indices.concat());
+        format!(
+            "; FBX 7.4.0 project file\n\
+             FBXHeaderExtension:  {{\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}}\n\
+             Objects:  {{\n\
+             \tGeometry: 100, \"Geometry::Tetra\", \"Mesh\" {{\n\
+             \t\tVertices: *12 {{\n\t\t\ta: {vertices}\n\t\t}}\n\
+             \t\tPolygonVertexIndex: *12 {{\n\t\t\ta: {indices}\n\t\t}}\n\t}}\n\
+             \tModel: 200, \"Model::Tetra\", \"Mesh\" {{\n\t\tVersion: 232\n\t}}\n}}\n\
+             Connections:  {{\n\tC: \"OO\",100,200\n\tC: \"OO\",200,0\n}}\n"
+        )
+    }
+
+    fn comma_separated(values: &[impl ToString]) -> String {
+        let values = values.iter().map(ToString::to_string);
+        values.collect::<Vec<_>>().join(",")
+    }
+
+    fn gltf_buffer() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        for value in CORNERS.concat() {
+            buffer.extend_from_slice(&value.to_le_bytes());
+        }
+        for index in FACES.concat() {
+            buffer.extend_from_slice(&index.to_le_bytes());
+        }
+        buffer
+    }
+
+    /// A red tetrahedron; `uri` names the external buffer of a `.gltf` file.
+    fn gltf_document(uri: Option<&str>) -> String {
+        let mut document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.0, 0.0, 1.0]}}],
+            "meshes": [{"primitives": [
+                {"attributes": {"POSITION": 0}, "indices": 1, "material": 0}
+            ]}],
+            "buffers": [{"byteLength": 72}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 48, "byteLength": 24}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                 "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]},
+                {"bufferView": 1, "componentType": 5123, "count": 12, "type": "SCALAR"}
+            ]
+        });
+        if let Some(uri) = uri {
+            document["buffers"][0]["uri"] = uri.into();
+        }
+        document.to_string()
+    }
+
+    fn glb_model() -> Vec<u8> {
+        let mut document = gltf_document(None).into_bytes();
+        document.resize(document.len().next_multiple_of(4), b' ');
+        let buffer = gltf_buffer();
+        let mut model = b"glTF".to_vec();
+        for value in [2, 12 + 8 + document.len() + 8 + buffer.len()] {
+            model.extend_from_slice(&(value as u32).to_le_bytes());
+        }
+        for (kind, chunk) in [(b"JSON", &document), (b"BIN\0", &buffer)] {
+            model.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            model.extend_from_slice(kind);
+            model.extend_from_slice(chunk);
+        }
+        model
+    }
+
+    fn write_3mf(path: &Path) {
+        let vertices = CORNERS
+            .map(|[x, y, z]| format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#))
+            .concat();
+        let triangles = FACES
+            .map(|[a, b, c]| format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#))
+            .concat();
+        let model = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>{vertices}</vertices><triangles>{triangles}</triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#
+        );
+        let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, body) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#,
+            ),
+            ("3D/3dmodel.model", model.as_str()),
+        ] {
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(body.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap();
+    }
+
+    /// Every format the app offers a 3D preview for, so an importer update that
+    /// drops or breaks one fails here.
+    #[test]
+    fn every_previewable_model_format_imports_and_renders() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = |name: &str| temp.path().join(name);
+        fs::write(at("tetra.stl"), stl_model()).unwrap();
+        fs::write(at("tetra.ply"), ply_model()).unwrap();
+        fs::write(at("tetra.fbx"), fbx_model()).unwrap();
+        fs::write(at("tetra.gltf"), gltf_document(Some("tetra.bin"))).unwrap();
+        fs::write(at("tetra.bin"), gltf_buffer()).unwrap();
+        fs::write(at("tetra.glb"), glb_model()).unwrap();
+        write_3mf(&at("tetra.3mf"));
+        // The grid alone, so only pixels the model itself covers are counted.
+        let mut empty = sample_geometry();
+        empty.triangles.clear();
+        let empty = rasterize(&empty, ModelCamera::default(), 480, 320).unwrap();
+
+        for format in ["stl", "ply", "fbx", "gltf", "glb", "3mf"] {
+            let path = at(&format!("tetra.{format}"));
+            let geometry =
+                load_geometry(&path).unwrap_or_else(|error| panic!("{format}: {error:?}"));
+            assert_eq!(geometry.format, format.to_ascii_uppercase());
+            assert_eq!(geometry.mesh_count, 1, "{format}");
+            assert_eq!(geometry.triangle_count, 4, "{format}");
+            assert!((4..=12).contains(&geometry.vertex_count), "{format}");
+            if format.starts_with("gl") {
+                assert_eq!(geometry.triangles[0].color, [255, 0, 0], "{format}");
+            }
+
+            let preview = ModelPreviewCache::default()
+                .render(&path, ModelCamera::default(), 480, 320)
+                .unwrap_or_else(|error| panic!("{format}: {error:?}"));
+            let pixels = preview.frame.rgba.as_chunks::<4>().0.iter();
+            let drawn = pixels.zip(empty.rgba.as_chunks::<4>().0);
+            let drawn = drawn.filter(|(pixel, grid)| pixel != grid).count();
+            assert!(drawn > 1_000, "{format} drew only {drawn} pixels");
+        }
+    }
+
     #[test]
     fn invalid_and_flat_models_fail_recoverably() {
         let temp = tempfile::tempdir().unwrap();
