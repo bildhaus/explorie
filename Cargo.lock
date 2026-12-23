@@ -2154,7 +2154,7 @@ version = "0.1.0"
 
 [[package]]
 name = "explorie-gpui"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "cocoa 0.26.0",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "explorie-plugin-git"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "explorie-plugin-protocol",
  "serde_json",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "explorie-plugin-obsidian"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "explorie-plugin-protocol",
  "serde_json",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "explorie-plugin-syncthing"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dirs 7.0.0",
  "explorie-plugin-protocol",
